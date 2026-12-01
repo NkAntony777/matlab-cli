@@ -1,0 +1,31 @@
+{
+  "schema_version": "1.0",
+  "capabilities": {
+    "add_numbers": {
+      "docstring": "两个标量相加（演示用）",
+      "params": { "a": "double", "b": "double" },
+      "outputs": ["out"],
+      "toolboxes": ["MATLAB"]
+    },
+    "subtract_numbers": {
+      "docstring": "两个标量相减（演示参数顺序）",
+      "params": { "a": "double", "b": "double" },
+      "outputs": ["out"]
+    },
+    "make_artifacts": {
+      "docstring": "写出文件并声明 artifact（role + path）",
+      "params": { "out_dir": "char", "name": "char" },
+      "outputs": ["out"]
+    },
+    "types_demo": {
+      "docstring": "按 kind 返回不同类型的值（类型映射表演示）",
+      "params": { "kind": "char" },
+      "outputs": ["out"]
+    },
+    "unicode_demo": {
+      "docstring": "非 ASCII 往返（UTF-8 通道演示）",
+      "params": { "text": "char" },
+      "outputs": ["out"]
+    }
+  }
+}

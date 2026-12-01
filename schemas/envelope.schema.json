@@ -1,0 +1,472 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://matlab-cli.local/schemas/envelope.schema.json",
+  "title": "matlab-cli 输出信封",
+  "description": "matlab-cli 所有命令（含 MCP 出口）的统一输出信封。成功与失败共用同一组键；失败时 ok=false 且 error 非空。退出码 = error-codes.json 里 error.code 对应的 exit（ok=true 时为 0）。type=batch 时 output 始终保留 results/summary，整体退出码取各项最大值。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "ok",
+    "schema_version",
+    "type",
+    "provider",
+    "input",
+    "output",
+    "warnings",
+    "error",
+    "provenance"
+  ],
+  "properties": {
+    "ok": {
+      "type": "boolean",
+      "description": "true=成功；false=失败（error 必非空）"
+    },
+    "schema_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+$",
+      "description": "信封契约版本"
+    },
+    "type": {
+      "type": "string",
+      "description": "命令类型或能力 id（失败时为 error）"
+    },
+    "provider": {
+      "type": "string",
+      "description": "执行提供方，如 matlab:<version> 或 matlab-cli"
+    },
+    "input": {
+      "type": "object",
+      "description": "本次调用的入参回显"
+    },
+    "output": {
+      "type": "object",
+      "description": "结果数据（普通失败时为空对象；batch 失败时仍保留 results/summary）"
+    },
+    "warnings": {
+      "type": "array",
+      "description": "非致命问题；降级/忽略/部分支持都会在这里留痕",
+      "items": {
+        "$ref": "#/$defs/warning"
+      }
+    },
+    "error": {
+      "description": "失败详情；成功时为 null",
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/error"
+        }
+      ]
+    },
+    "provenance": {
+      "type": "object",
+      "description": "溯源信息（MATLAB 版本/后端/耗时/源码 sha256 等）",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "description": "溯源类别（matlab-execution/session-state/…）"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "backend": {
+          "type": "string",
+          "enum": [
+            "batch",
+            "daemon",
+            "engine",
+            "fake",
+            "runmat"
+          ],
+          "description": "执行后端（--backend 的取值域；auto 会被解析成实际后端）"
+        },
+        "transport": {
+          "type": "string",
+          "enum": [
+            "batch",
+            "daemon-socket",
+            "engine-attach",
+            "fake",
+            "runmat"
+          ],
+          "description": "请求送达 MATLAB 的方式。daemon-socket=常驻会话+本地 socket（默认快路径，CLI 进程不 import matlab.engine）；engine-attach=CLI 直接 connect_matlab 握手附着（mode 同为 attached，靠本字段区分）；batch=官方 matlab -batch；runmat=RunMat 运行时；fake=假后端"
+        },
+        "mode": {
+          "type": "string",
+          "description": "执行模式（attached/engine-self-started/one-shot-batch/degraded-batch/one-shot-runmat/fake-backend/batch-cold-start-benchmark）"
+        },
+        "duration_ms": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "call_started_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "batch_transport": {
+          "type": "string",
+          "enum": [
+            "daemon-batch",
+            "sequential"
+          ],
+          "description": "批量传输：daemon-batch=一次 socket 往返且服务端单锁；sequential=逐项执行"
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "batch"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "output": {
+            "type": "object",
+            "required": [
+              "results",
+              "summary"
+            ],
+            "properties": {
+              "results": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/batchResult"
+                }
+              },
+              "summary": {
+                "$ref": "#/$defs/batchSummary"
+              }
+            }
+          },
+          "provenance": {
+            "type": "object",
+            "required": [
+              "batch_transport"
+            ],
+            "properties": {
+              "batch_transport": {
+                "enum": [
+                  "daemon-batch",
+                  "sequential"
+                ]
+              }
+            }
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "ok": {
+                  "const": true
+                }
+              },
+              "required": [
+                "ok"
+              ]
+            },
+            "then": {
+              "properties": {
+                "error": {
+                  "type": "null"
+                },
+                "output": {
+                  "properties": {
+                    "results": {
+                      "items": {
+                        "allOf": [
+                          {
+                            "$ref": "#/$defs/batchResult"
+                          },
+                          {
+                            "properties": {
+                              "ok": {
+                                "const": true
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    },
+                    "summary": {
+                      "properties": {
+                        "failed": {
+                          "const": 0
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "ok": {
+                  "const": false
+                }
+              },
+              "required": [
+                "ok"
+              ]
+            },
+            "then": {
+              "properties": {
+                "error": {
+                  "$ref": "#/$defs/error"
+                },
+                "output": {
+                  "properties": {
+                    "results": {
+                      "contains": {
+                        "properties": {
+                          "ok": {
+                            "const": false
+                          }
+                        },
+                        "required": [
+                          "ok"
+                        ]
+                      }
+                    },
+                    "summary": {
+                      "properties": {
+                        "failed": {
+                          "minimum": 1
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "$defs": {
+    "batchResult": {
+      "$comment": "code 必须等于 error.code（成功时二者都为 null）；summary 计数必须与 results 一致。JSON Schema 2020-12 不能动态比较两个字段或计数数组，这些不变量由test/test_batch.py 的语义断言锁定；schema 约束可表达的状态组合。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "index",
+        "ok",
+        "code",
+        "exit_code",
+        "schema_version",
+        "type",
+        "provider",
+        "input",
+        "output",
+        "warnings",
+        "error",
+        "provenance"
+      ],
+      "properties": {
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "code": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exit_code": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 6
+        },
+        "schema_version": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+$"
+        },
+        "type": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "input": {
+          "type": "object"
+        },
+        "output": {
+          "type": "object"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/warning"
+          }
+        },
+        "error": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/error"
+            }
+          ]
+        },
+        "provenance": {
+          "type": "object"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "ok": {
+                "const": true
+              }
+            },
+            "required": [
+              "ok"
+            ]
+          },
+          "then": {
+            "properties": {
+              "code": {
+                "type": "null"
+              },
+              "exit_code": {
+                "const": 0
+              },
+              "error": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "ok": {
+                "const": false
+              }
+            },
+            "required": [
+              "ok"
+            ]
+          },
+          "then": {
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "exit_code": {
+                "minimum": 1
+              },
+              "error": {
+                "$ref": "#/$defs/error"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "batchSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total",
+        "succeeded",
+        "failed"
+      ],
+      "properties": {
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "succeeded": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "warning": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "message",
+        "path",
+        "hint",
+        "detail"
+      ],
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "稳定错误码，见 schemas/error-codes.json"
+        },
+        "message": {
+          "type": "string",
+          "description": "人读消息"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "出错位置（参数名/文件路径/JSON Pointer）"
+        },
+        "hint": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "下一步动作"
+        },
+        "detail": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "结构化补充信息"
+        }
+      }
+    }
+  }
+}

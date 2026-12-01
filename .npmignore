@@ -1,0 +1,36 @@
+# npm 分发只带上运行必需的源码、数据目录与文档。
+# 运行时产物与本机状态一个都不进包。
+
+# Python 运行时产物
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# 本机运行时状态（会话登记表等）
+.matlab-cli/
+.matlab-cli-state/
+
+# 本机工作树与临时产物
+.worktrees/
+.tmp/
+tmp/
+
+# 测量与证据产物（不进公开包：含本机路径）
+artifacts/
+tools/
+
+# 测试与契约测试夹具
+test/
+
+# 编辑器
+.vscode/
+.idea/
+
+# 动效的中间产物（只留 demo.gif 进包，mp4/cast/transcript 走仓库）
+docs/assets/brand/demo.mp4
+docs/assets/brand/demo.cast
+docs/assets/brand/transcript.txt

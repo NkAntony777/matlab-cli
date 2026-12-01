@@ -1,0 +1,213 @@
+==============================================================================
+matlab-cli 真实运行 transcript
+==============================================================================
+
+本文件由 scripts/make-transcript.py 从 motion/inputs/ 自动生成。
+inputs/ 里每个 .txt 都是 scripts/capture-cli-output.ps1 真跑出来的原始 stdout，
+墙钟耗时来自同一次采集（inputs/timings.json）。
+
+采集时间：2026-12-01 18:53:54（本机时区）
+执行环境：Windows / PowerShell 7 / MATLAB R2026b (26.2.0.3433840)
+CLI 解释器：D:\...\python.exe（装 matlabengine 26.2.5）
+运行时状态目录：D:\...（刻意不放仓库里）
+
+------------------------------------------------------------------------------
+【能力发现：命令面】
+$ matlab-cli --help
+真实墙钟：200.7 ms
+------------------------------------------------------------------------------
+{
+  "ok": true,
+  "schema_version": "1.0",
+  "type": "help",
+  "provider": "matlab-cli",
+  "input": {},
+  "output": {
+    "commands": {
+      "doctor": "环境自检：MATLAB 路径/版本/许可/冷启动耗时/后端可用性/会话状态",
+      "list": "能力发现：列出可调用的 .m 函数与脚本（含签名/docstring/sha256/工具箱）",
+      "run": "调用一个 .m 函数：run <fn> --args '<json>'；批量：run [fn] --batch '<json>'",
+      "script": "运行一个 .m 脚本：script <file.m>",
+      "session": "常驻共享 MATLAB 会话：session list|start|stop|gc|status",
+      "bench": "实测冷启动 vs 热调用延迟",
+      "schema": "导出机器可读契约：schema [--what envelope|errors|type-mapping|all]"
+    },
+    "globalOptions": {
+      "json": "完整 JSON 信封（默认）",
+      "text": "人读文本",
+      "debug": "失败时把堆栈写到 stderr",
+      "backend": "执行后端：auto|engine|batch|runmat|fake（默认 auto）",
+      "timeout": "单次执行超时秒数（软超时）",
+      "queue-timeout": "共享会话许可排队超时秒数（默认 30）",
+      "cap-dir": "能力目录（.m 文件所在目录）",
+      "registry": "能力注册表文件（默认 <cap-dir>/capabilities.json）",
+      "matlab": "matlab.exe 路径",
+      "session": "指定共享 MATLAB 会话名",
+      "cwd": "MATLAB 工作目录（默认=脚本/能力所在目录）",
+      "keep-workspace": "保留常驻会话基础工作区（默认：每次调用开始清空，见 CONTRACT §9.7）",
+      "artifact-dir": "artifact 相对路径的基准目录",
+      "max-sessions": "并发会话上限（默认 1）",
+      "stop-servicehost": "会话结束时顺手停掉 MathWorks Service Host（默认关；会影响 Connector/在线许可/包管理/Copilot/遥测，详见 CONTRACT.md 9.8）",
+      "idle-timeout": "会话空闲自动回收阈值秒数（默认 1800）",
+      "strict": "list 用：任一能力签名解析不出即以退出码 4 失败",
+      "brief": "list 用：只输出能力 id 与参数",
+      "what": "schema 用：导出哪一份契约",
+      "args": "run 用：JSON 对象字面量",
+      "batch": "run 用：批量调用 JSON 数组（与 expr/args/args-file/batch-file 互斥）",
+      "batch-file": "run 用：批量调用 JSON 数组文件",
+      "name": "session stop 用：会话名",
+      "alias": "session start 用：稳定别名",
+      "calls": "bench 用：热调用样本数",
+      "repeat": "bench/doctor 用：重复次数",
+      "help": "帮助"
+    },
+    "exitCodes": [
+      {
+        "exit": 0,
+        "meaning": "成功"
+      },
+      {
+        "exit": 1,
+        "meaning": "MATLAB 运行期错误"
+      },
+      {
+        "exit": 2,
+        "meaning": "用法错误"
+      },
+      {
+        "exit": 3,
+        "meaning": "输入非法"
+      },
+      {
+        "exit": 4,
+        "meaning": "能力或后端不可用"
+      },
+      {
+        "exit": 5,
+        "meaning": "内部错误"
+      },
+      {
+        "exit": 6,
+        "meaning": "超时"
+      }
+    ],
+    "errorCodes": [
+      "ARTIFACT_MISSING",
+      "BACKEND_UNAVAILABLE",
+      "CAPABILITY_DEPENDENCY_MISSING",
+      "CAPABILITY_SIGNATURE_UNPARSABLE",
+      "CAPABILITY_UNAVAILABLE",
+      "INPUT_EMPTY",
+      "INPUT_INVALID_JSON",
+      "INPUT_INVALID_VALUE",
+      "INPUT_MISSING_FIELD",
+      "INPUT_NOT_OBJECT",
+      "INPUT_SCHEMA_VIOLATION",
+      "INPUT_TOO_LARGE",
+      "INPUT_TYPE_UNSUPPORTED",
+      "INTERNAL_ERROR",
+      "OUTPUT_TOO_LARGE",
+      "OUTPUT_TYPE_UNSUPPORTED",
+      "RUNTIME_ERROR",
+      "SESSION_LIMIT_EXCEEDED",
+      "SESSION_QUEUE_TIMEOUT",
+      "SESSION_UNAVAILABLE",
+      "TIMEOUT",
+      "USAGE_BAD_ARGUMENT",
+      "USAGE_CONFLICTING_ARGUMENTS",
+      "USAGE_MISSING_ARGUMENT",
+      "USAGE_NO_COMMAND",
+      "USAGE_UNEXPECTED_ARGUMENT",
+      "USAGE_UNKNOWN_CAPABILITY",
+      "USAGE_UNKNOWN_COMMAND",
+      "USAGE_UNKNOWN_OPTION"
+    ],
+    "schema_version": "1.0"
+  },
+  "warnings": [],
+  "error": null,
+  "provenance": {
+    "kind": "help",
+    "provider": "matlab-cli",
+    "evidence": [],
+    "residual": null
+  }
+}
+
+------------------------------------------------------------------------------
+【拉起常驻会话】
+$ matlab-cli session start --detached
+真实墙钟：5830.1 ms
+------------------------------------------------------------------------------
+[ok] session
+{
+  "session": "MATLAB_20048",
+  "matlab_pid": 20048,
+  "holder_pid": 29112,
+  "alias": "default",
+  "idle_timeout_sec": 1800,
+  "detached": true
+}
+
+------------------------------------------------------------------------------
+【环境自检（已附着常驻会话）】
+$ matlab-cli doctor
+真实墙钟：1034.5 ms
+------------------------------------------------------------------------------
+[ok] doctor
+  matlab-exe             OK    D:\...\matlab.exe
+  python                 OK    3.12.15 (D:\...\python.exe)
+  windows-acp            OK    ACP=936（MATLAB 控制台输出按此代码页编码；本 CLI 的数据通道走 UTF-8 文件）
+  engine-backend         OK    matlabengine 可导入
+  cap-dir                OK    D:\...
+  state-dir              OK    D:\...
+  registry               OK    D:\...\capabilities.json（已加载，5 条能力声明）
+  shared-session         OK    已发现共享会话 MATLAB_20048（run/script/doctor 会自动附着，不再新起 MATLAB）
+  matlab-attach          OK    附着到共享会话 MATLAB_20048 用时 0.569 s（未新起 MATLAB）
+  matlab-version         OK    26.2.0.3433840 (R2026b) Update 1 / 2026b
+  matlab-license         OK    license('test','MATLAB') = 1.0
+  toolboxes              OK    MATLAB 26.2（许可可用）；MATLAB Copilot 26.2（许可不可用）；Simulink 26.2（许可可用）
+  session-resources      OK    常驻 MATLAB：RSS 886.7 MB / Private 755.8 MB / 线程 122；空闲回收阈值 1800 s（剩余 1797 s）
+  cli-resources          OK    CLI 自身：RSS 136.4 MB / 线程 22
+  session-locks          OK    无排队锁
+  performance            OK    当前附着在常驻会话上：单次调用0.30 s（基线中位 302.6 ms）；会话常驻内存 886.7 MB，空闲 1797 s 后自动回收
+  mode = attached
+
+------------------------------------------------------------------------------
+【毫秒级调用】
+$ matlab-cli run add_numbers --args '{"a":2,"b":40}'
+真实墙钟：611.3 ms
+------------------------------------------------------------------------------
+[ok] add_numbers
+{
+  "value": 42,
+  "console": "",
+  "artifacts": [],
+  "workspace": {},
+  "workspace_cleared": null
+}
+  [耗时] 433.8 ms  后端=daemon  模式=attached  MATLAB=26.2.0.3433840 (R2026b) Update 1
+
+------------------------------------------------------------------------------
+【（附录）无会话时的冷启动自检】
+$ matlab-cli doctor
+真实墙钟：16082.3 ms
+------------------------------------------------------------------------------
+[ok] doctor
+  matlab-exe             OK    D:\...\matlab.exe
+  python                 OK    3.12.15 (D:\...\python.exe)
+  windows-acp            OK    ACP=936（MATLAB 控制台输出按此代码页编码；本 CLI 的数据通道走 UTF-8 文件）
+  engine-backend         OK    matlabengine 可导入
+  cap-dir                OK    D:\...
+  state-dir              OK    D:\...
+  registry               OK    D:\...\capabilities.json（已加载，5 条能力声明）
+  shared-session         FAIL  无共享会话（每次调用都要新起 MATLAB，约 16.8 s（基线中位，见 performance 检查项的来源标注））。先跑 `matlab-cli session start --detached` 可把单次调用降到亚秒级
+  matlab-cold-start      OK    matlab -batch 冷启动中位 15.722 s（样本 [15.722]）
+  matlab-version         OK    26.2.0.3433840 (R2026b) Update 1 / 2026b
+  matlab-license         OK    license('test','MATLAB') = 1
+  toolboxes              OK    MATLAB 26.2（许可可用）；MATLAB Copilot 26.2（许可不可用）；Simulink 26.2（许可可用）
+  session-resources      OK    无共享会话
+  cli-resources          OK    CLI 自身：RSS 47.6 MB / 线程 7
+  session-locks          OK    无排队锁
+  performance            OK    一次性 batch：单次调用16.82 s（基线中位 16822.73 ms）
+  mode = one-shot-batch

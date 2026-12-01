@@ -1,0 +1,238 @@
+{
+  "schema_version": "1.0",
+  "exit_codes": [
+    {
+      "exit": 0,
+      "meaning": "成功"
+    },
+    {
+      "exit": 1,
+      "meaning": "MATLAB 运行期错误"
+    },
+    {
+      "exit": 2,
+      "meaning": "用法错误"
+    },
+    {
+      "exit": 3,
+      "meaning": "输入非法"
+    },
+    {
+      "exit": 4,
+      "meaning": "能力或后端不可用"
+    },
+    {
+      "exit": 5,
+      "meaning": "内部错误"
+    },
+    {
+      "exit": 6,
+      "meaning": "超时"
+    }
+  ],
+  "error_codes": [
+    {
+      "code": "ARTIFACT_MISSING",
+      "exit": 1,
+      "summary": "能力声明的 artifact 文件不存在",
+      "hint": "确认能力函数真的写出了该文件；`error.path` 是声明的路径",
+      "inherited_from_reference": false
+    },
+    {
+      "code": "BACKEND_UNAVAILABLE",
+      "exit": 4,
+      "summary": "执行后端不可用",
+      "hint": "跑 `matlab-cli doctor` 看后端状态；可用 `--backend batch` 退回官方 -batch",
+      "inherited_from_reference": false
+    },
+    {
+      "code": "CAPABILITY_DEPENDENCY_MISSING",
+      "exit": 4,
+      "summary": "能力依赖缺失",
+      "hint": "安装缺失的工具箱或依赖后重试",
+      "inherited_from_reference": true
+    },
+    {
+      "code": "CAPABILITY_SIGNATURE_UNPARSABLE",
+      "exit": 4,
+      "summary": "无法解析 .m 函数签名",
+      "hint": "把函数头改成一行式 `function out = name(a, b)`，或用能力注册表显式声明签名",
+      "inherited_from_reference": false
+    },
+    {
+      "code": "CAPABILITY_UNAVAILABLE",
+      "exit": 4,
+      "summary": "能力已声明但当前不可用",
+      "hint": "跑 `matlab-cli doctor` 看环境；能力可能依赖缺失的工具箱或后端",
+      "inherited_from_reference": true
+    },
+    {
+      "code": "INPUT_EMPTY",
+      "exit": 3,
+      "summary": "输入为空（没有读到内容）",
+      "hint": "确认输入源里有内容",
+      "inherited_from_reference": true
+    },
+    {
+      "code": "INPUT_INVALID_JSON",
+      "exit": 3,
+      "summary": "输入不是合法 JSON",
+      "hint": "检查引号、逗号与转义",
+      "inherited_from_reference": true
+    },
+    {
+      "code": "INPUT_INVALID_VALUE",
+      "exit": 3,
+      "summary": "字段值非法",
+      "hint": "按 `error.path` 指出的位置修正取值",
+      "inherited_from_reference": true
+    },
+    {
+      "code": "INPUT_MISSING_FIELD",
+      "exit": 3,
+      "summary": "缺少必填字段",
+      "hint": "按函数签名补齐该参数",
+      "inherited_from_reference": true
+    },
+    {
+      "code": "INPUT_NOT_OBJECT",
+      "exit": 3,
+      "summary": "输入必须是 JSON 对象",
+      "hint": "`--args` 的顶层必须是 `{...}`",
+      "inherited_from_reference": false
+    },
+    {
+      "code": "INPUT_SCHEMA_VIOLATION",
+      "exit": 3,
+      "summary": "输入不符合 schema",
+      "hint": "对照 `matlab-cli schema` 与能力声明校验",
+      "inherited_from_reference": true
+    },
+    {
+      "code": "INPUT_TOO_LARGE",
+      "exit": 3,
+      "summary": "入参超过大小上限",
+      "hint": "把数据分块传（每块单独调用），或调大配置里的 max_arg_bytes；上限与实测的规模边界见 CONTRACT.md `4.3",
+      "inherited_from_reference": false
+    },
+    {
+      "code": "INPUT_TYPE_UNSUPPORTED",
+      "exit": 3,
+      "summary": "输入类型不在 JSON↔MATLAB 映射表的支持范围内",
+      "hint": "查 `matlab-cli schema --type-mapping` 看该类型的支持级别；不支持的类型必须显式改造，不能静默降级",
+      "inherited_from_reference": false
+    },
+    {
+      "code": "INTERNAL_ERROR",
+      "exit": 5,
+      "summary": "内部错误",
+      "hint": "加 `--debug` 重跑，堆栈会写到 stderr",
+      "inherited_from_reference": true
+    },
+    {
+      "code": "OUTPUT_TOO_LARGE",
+      "exit": 4,
+      "summary": "回包超过大小上限",
+      "hint": "把结果分块取回（每次取一段），或让能力把大数据写成文件、使用 artifacts 契约取回（role+sha256 可判定）；确需更大回包可调大配置里的 max_response_bytes；上限口径见 CONTRACT.md 9.8",
+      "inherited_from_reference": false
+    },
+    {
+      "code": "OUTPUT_TYPE_UNSUPPORTED",
+      "exit": 4,
+      "summary": "输出类型不在 JSON↔MATLAB 映射表的支持范围内",
+      "hint": "查 `matlab-cli schema --what type-mapping` 看该类型的支持级别；不支持的类型必须显式改造，不能静默降级",
+      "inherited_from_reference": false
+    },
+    {
+      "code": "RUNTIME_ERROR",
+      "exit": 1,
+      "summary": "MATLAB 运行期错误",
+      "hint": "看 `error.detail.exceptions` 里的 MATLAB 标识符与调用栈",
+      "inherited_from_reference": false
+    },
+    {
+      "code": "SESSION_LIMIT_EXCEEDED",
+      "exit": 4,
+      "summary": "会话数超过上限",
+      "hint": "本机单用户许可只允许有限个并发会话；先 `session stop` 掉闲置会话",
+      "inherited_from_reference": false
+    },
+    {
+      "code": "SESSION_QUEUE_TIMEOUT",
+      "exit": 6,
+      "summary": "等待共享会话的许可排队超时",
+      "hint": "同一时刻只有一个调用能占用共享会话；调大 `--queue-timeout` 或换用独立进程后端",
+      "inherited_from_reference": false
+    },
+    {
+      "code": "SESSION_UNAVAILABLE",
+      "exit": 4,
+      "summary": "共享会话不可用",
+      "hint": "跑 `matlab-cli session list` 看现存会话；必要时 `session start --detached`",
+      "inherited_from_reference": false
+    },
+    {
+      "code": "TIMEOUT",
+      "exit": 6,
+      "summary": "执行超时",
+      "hint": "调大 `--timeout`；注意引擎后端是软超时，MATLAB 侧计算仍会跑完",
+      "inherited_from_reference": false
+    },
+    {
+      "code": "USAGE_BAD_ARGUMENT",
+      "exit": 2,
+      "summary": "参数值格式错误",
+      "hint": "按 `--help` 修正该选项的取值格式",
+      "inherited_from_reference": true
+    },
+    {
+      "code": "USAGE_CONFLICTING_ARGUMENTS",
+      "exit": 2,
+      "summary": "参数互斥冲突",
+      "hint": "去掉其中一个冲突参数",
+      "inherited_from_reference": true
+    },
+    {
+      "code": "USAGE_MISSING_ARGUMENT",
+      "exit": 2,
+      "summary": "缺少必需参数",
+      "hint": "按 `--help` 的用法补齐参数",
+      "inherited_from_reference": true
+    },
+    {
+      "code": "USAGE_NO_COMMAND",
+      "exit": 2,
+      "summary": "未指定命令",
+      "hint": "运行 `matlab-cli --help` 看命令面",
+      "inherited_from_reference": true
+    },
+    {
+      "code": "USAGE_UNEXPECTED_ARGUMENT",
+      "exit": 2,
+      "summary": "多余的位置参数",
+      "hint": "去掉多余的位置参数",
+      "inherited_from_reference": true
+    },
+    {
+      "code": "USAGE_UNKNOWN_CAPABILITY",
+      "exit": 2,
+      "summary": "未知能力 id",
+      "hint": "先跑 `matlab-cli list --json` 看已登记能力；能力 id 是 .m 文件的函数名",
+      "inherited_from_reference": true
+    },
+    {
+      "code": "USAGE_UNKNOWN_COMMAND",
+      "exit": 2,
+      "summary": "未知命令",
+      "hint": "运行 `matlab-cli --help` 看可用命令",
+      "inherited_from_reference": true
+    },
+    {
+      "code": "USAGE_UNKNOWN_OPTION",
+      "exit": 2,
+      "summary": "未知选项",
+      "hint": "运行 `matlab-cli --help` 看全局选项",
+      "inherited_from_reference": true
+    }
+  ]
+}

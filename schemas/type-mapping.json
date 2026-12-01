@@ -1,0 +1,317 @@
+{
+  "schema_version": "1.0",
+  "support_levels": [
+    "supported",
+    "partial",
+    "unsupported"
+  ],
+  "directions": [
+    "in",
+    "out",
+    "in+out"
+  ],
+  "input_unsupported_code": "INPUT_TYPE_UNSUPPORTED",
+  "output_unsupported_code": "OUTPUT_TYPE_UNSUPPORTED",
+  "types": [
+    {
+      "matlab": "double",
+      "scope": "scalar",
+      "json": "number",
+      "direction": "in+out",
+      "support": "supported",
+      "error_code": null,
+      "reason": "",
+      "notes": "JSON 数字 -> MATLAB 标量 double；MATLAB 标量 double -> JSON 数字。"
+    },
+    {
+      "matlab": "double",
+      "scope": "vector",
+      "json": "array<number>",
+      "direction": "in+out",
+      "support": "supported",
+      "error_code": null,
+      "reason": "",
+      "notes": "一维数字数组 -> 1xN 行向量（与 jsondecode 同向）；反向还原为 1 ��数组。"
+    },
+    {
+      "matlab": "double",
+      "scope": "matrix",
+      "json": "array<array<number>>",
+      "direction": "in+out",
+      "support": "supported",
+      "error_code": null,
+      "reason": "",
+      "notes": "二维嵌套数组 -> MxN 矩阵；外层长度=行数，内层=列数。"
+    },
+    {
+      "matlab": "double",
+      "scope": "nd",
+      "json": "array<array<array<number>>>",
+      "direction": "in+out",
+      "support": "partial",
+      "error_code": null,
+      "reason": "维度信息靠嵌套形状承载，超过三维后形状语义由调用方自行约定",
+      "notes": "三维及以上按嵌套数组逐层展开。"
+    },
+    {
+      "matlab": "double",
+      "scope": "nonfinite",
+      "json": "null",
+      "direction": "out",
+      "support": "partial",
+      "error_code": null,
+      "reason": "JSON 没有 NaN/Inf 的字面量",
+      "notes": "NaN/Inf 按 JSON 惯例记为 null，并产出诊断 NON_FINITE_AS_NULL。"
+    },
+    {
+      "matlab": "single",
+      "scope": "any",
+      "json": "number",
+      "direction": "in+out",
+      "support": "supported",
+      "error_code": null,
+      "reason": "",
+      "notes": "单精度；JSON number 无类型位，按 double 解析后由 MATLAB 收敛。"
+    },
+    {
+      "matlab": "int8|int16|int32|uint8|uint16|uint32",
+      "scope": "any",
+      "json": "number",
+      "direction": "in+out",
+      "support": "supported",
+      "error_code": null,
+      "reason": "",
+      "notes": "整型；取值范围由 MATLAB 侧校验，超范围由 MATLAB 报运行期错误。"
+    },
+    {
+      "matlab": "int64|uint64",
+      "scope": "any",
+      "json": "number",
+      "direction": "in+out",
+      "support": "partial",
+      "error_code": null,
+      "reason": "JSON number 是双精度，超过 2^53 的整数无法精确表示",
+      "notes": "入参侧：超过 2^53 的 JSON 整数**显式报错**（INPUT_INVALID_VALUE + hint，P1-5，--args/--args-file/--set 同口径）；出参侧：超出精确范围即丢精度并留痕（MATLAB diagnostics INT64_PRECISION -> warnings[]）。"
+    },
+    {
+      "matlab": "logical",
+      "scope": "scalar",
+      "json": "boolean",
+      "direction": "in+out",
+      "support": "supported",
+      "error_code": null,
+      "reason": "",
+      "notes": "JSON true/false -> MATLAB logical 标量。"
+    },
+    {
+      "matlab": "logical",
+      "scope": "array",
+      "json": "array<boolean>",
+      "direction": "in+out",
+      "support": "supported",
+      "error_code": null,
+      "reason": "",
+      "notes": "布尔数组 -> logical 数组。"
+    },
+    {
+      "matlab": "char",
+      "scope": "scalar",
+      "json": "string",
+      "direction": "in+out",
+      "support": "supported",
+      "error_code": null,
+      "reason": "",
+      "notes": "JSON 字符串 -> 1x1 char；MATLAB 1x1 char -> JSON 字符串。"
+    },
+    {
+      "matlab": "char",
+      "scope": "matrix",
+      "json": "string",
+      "direction": "out",
+      "support": "partial",
+      "error_code": null,
+      "reason": "char 矩阵的**列结构**在 JSON 字符串里无法表达",
+      "notes": "被拼成单个字符串（列结构丢失），产出诊断 CHAR_MATRIX_FLATTENED。"
+    },
+    {
+      "matlab": "string",
+      "scope": "scalar",
+      "json": "string",
+      "direction": "in+out",
+      "support": "supported",
+      "error_code": null,
+      "reason": "",
+      "notes": "MATLAB string 标量 <-> JSON 字符串。"
+    },
+    {
+      "matlab": "string",
+      "scope": "array",
+      "json": "array<string>",
+      "direction": "in+out",
+      "support": "partial",
+      "error_code": null,
+      "reason": "string 数组的 missing（<missing>）在 JSON 里没有对应值",
+      "notes": "缺失值记为空字符串（产出诊断 STRING_ARRAY_MISSING）。"
+    },
+    {
+      "matlab": "cell",
+      "scope": "array",
+      "json": "array",
+      "direction": "in+out",
+      "support": "supported",
+      "error_code": null,
+      "reason": "",
+      "notes": "cell 数组 <-> 混合类型数组；元素类型各自按本表递归判定。空数组口径（P1-3）：入参 `[]` 只有 cell 声明（或无声明直通）下合法；交付形态取决于声明方式——arguments 块声明 cell 时 MATLAB 参数校验把 `[]` 转成 0×0 cell（实测），仅注册表/无声明时是 0×0 double（jsondecode 事实，daemon-socket 与 engine 文件两通道逐字一致）；出参 `{}` 与 `[]` 都编码为 `[]`（jsonencode 事实）⇒ 空数组不往返。"
+    },
+    {
+      "matlab": "cellstr",
+      "scope": "array",
+      "json": "array<string>",
+      "direction": "in+out",
+      "support": "supported",
+      "error_code": null,
+      "reason": "",
+      "notes": "cellstr（全是 char 的 cell）<-> 字符串数组；与普通 cell 按元素递归判定一致。"
+    },
+    {
+      "matlab": "struct",
+      "scope": "scalar",
+      "json": "object",
+      "direction": "in+out",
+      "support": "supported",
+      "error_code": null,
+      "reason": "",
+      "notes": "标量结构体 <-> JSON 对象；字段名必须是合法 MATLAB 标识符。"
+    },
+    {
+      "matlab": "struct",
+      "scope": "array",
+      "json": "array<object>",
+      "direction": "in+out",
+      "support": "supported",
+      "error_code": null,
+      "reason": "",
+      "notes": "结构体数组 <-> 对象数组；MATLAB 语义会自动把字段并集补到所有元素（缺失值为 []）。STRUCT_ARRAY_FIELD_MISMATCH 仅为防御异常/非标准表示，正常路径不触发；JSON 异构对象数组经 jsondecode 通常成为 cell。"
+    },
+    {
+      "matlab": "struct",
+      "scope": "nested",
+      "json": "object",
+      "direction": "in+out",
+      "support": "supported",
+      "error_code": null,
+      "reason": "",
+      "notes": "嵌套结构体（struct 字段里还有 struct/cell）逐层递归编码。"
+    },
+    {
+      "matlab": "table",
+      "scope": "any",
+      "json": "object{columns, column_types, row_count, kind}",
+      "direction": "out",
+      "support": "partial",
+      "error_code": null,
+      "reason": "JSON 没有表格类型；**列类型受限**：cell 列会变成嵌套数组，categorical 列会变成 {values, categories}，datetime 列变成字符串，自定义 class 列会报 OUTPUT_TYPE_UNSUPPORTED",
+      "notes": "table 编码为 {kind, columns, column_types, row_count}，列名作为 columns 的键；产出诊断 TABLE_AS_OBJECT。"
+    },
+    {
+      "matlab": "timetable",
+      "scope": "any",
+      "json": "object{columns, column_types, row_count, time}",
+      "direction": "out",
+      "support": "partial",
+      "error_code": null,
+      "reason": "同 table；另外时间列按 ISO 8601 字符串输出（时区信息丢失）",
+      "notes": "timetable 比 table 多一个 time 字段（行时间戳数组）。"
+    },
+    {
+      "matlab": "categorical",
+      "scope": "any",
+      "json": "object{values, categories}",
+      "direction": "out",
+      "support": "partial",
+      "error_code": null,
+      "reason": "JSON 没有分类类型；**类别顺序与 missing 语义**只能近似",
+      "notes": "编码为 {values, categories}：values 是字符串数组，categories 是类别列表；missing 记空串（诊断 CATEGORICAL_AS_STRINGS）。"
+    },
+    {
+      "matlab": "datetime",
+      "scope": "any",
+      "json": "string(ISO8601)",
+      "direction": "out",
+      "support": "partial",
+      "error_code": null,
+      "reason": "**时区、Format、NaT** 在字符串里无法表达",
+      "notes": "按 ISO 8601 字符串输出（诊断 DATETIME_AS_STRING）。"
+    },
+    {
+      "matlab": "duration",
+      "scope": "any",
+      "json": "string",
+      "direction": "out",
+      "support": "partial",
+      "error_code": null,
+      "reason": "duration 的 Format 与负时长语义在字符串里简化",
+      "notes": "按 MATLAB 显示格式的字符串输出（诊断 DURATION_AS_STRING）。"
+    },
+    {
+      "matlab": "sparse",
+      "scope": "any",
+      "json": "object{format, rows, cols, nnz, i, j, v}",
+      "direction": "out",
+      "support": "supported",
+      "error_code": null,
+      "reason": "",
+      "notes": "按 (i, j, v) 三元组编码，避免稠密化撑爆内存（诊断 SPARSE_AS_TRIPLET）。"
+    },
+    {
+      "matlab": "complex",
+      "scope": "any",
+      "json": "object{real, imag}",
+      "direction": "out",
+      "support": "partial",
+      "error_code": null,
+      "reason": "JSON 没有复数类型",
+      "notes": "编码为 {real, imag}（诊断 COMPLEX_AS_OBJECT）。"
+    },
+    {
+      "matlab": "function_handle",
+      "scope": "any",
+      "json": null,
+      "direction": "out",
+      "support": "unsupported",
+      "error_code": "OUTPUT_TYPE_UNSUPPORTED",
+      "reason": "函数句柄没有可移植的 JSON 表示（MATLAB/Octave 内部函数指针）",
+      "notes": "显式报 OUTPUT_TYPE_UNSUPPORTED，不静默降级。"
+    },
+    {
+      "matlab": "classdef",
+      "scope": "any",
+      "json": null,
+      "direction": "out",
+      "support": "unsupported",
+      "error_code": "OUTPUT_TYPE_UNSUPPORTED",
+      "reason": "classdef 对象的**内部状态不可通用序列化**（私有属性、对象身份、句柄语义都丢失）",
+      "notes": "显式报 OUTPUT_TYPE_UNSUPPORTED；建议能力函数自己转成 struct 再返回。"
+    },
+    {
+      "matlab": "gpuArray",
+      "scope": "any",
+      "json": null,
+      "direction": "out",
+      "support": "unsupported",
+      "error_code": "OUTPUT_TYPE_UNSUPPORTED",
+      "reason": "GPU 数组需要专用传输通道（CUDA/主机显存拷贝），本 CLI 不提供",
+      "notes": "显式报 OUTPUT_TYPE_UNSUPPORTED；本机若无 GPU 则该类型根本不会出现。"
+    },
+    {
+      "matlab": "null",
+      "scope": "any",
+      "json": null,
+      "direction": "in",
+      "support": "unsupported",
+      "error_code": "INPUT_TYPE_UNSUPPORTED",
+      "reason": "MATLAB 没有与 JSON null 对应的值（空值要用 [] 或 missing）",
+      "notes": "入参显式报 INPUT_TYPE_UNSUPPORTED；出参用 null 表示 NaN/Inf。"
+    }
+  ]
+}

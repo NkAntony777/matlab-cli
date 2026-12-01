@@ -1,0 +1,60 @@
+{
+  "name": "matlab-cli",
+  "version": "1.6.0",
+  "description": "Call MATLAB from the command line with structured JSON output, a frozen contract, and judgeable exit codes — 让 Agent 与脚本以命令行方式可靠调用 MATLAB",
+  "keywords": [
+    "matlab",
+    "cli",
+    "agent",
+    "mcp",
+    "automation",
+    "json",
+    "command-line"
+  ],
+  "homepage": "https://github.com/NkAntony777/matlab-cli#readme",
+  "bugs": {
+    "url": "https://github.com/NkAntony777/matlab-cli/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/NkAntony777/matlab-cli.git"
+  },
+  "license": "Apache-2.0",
+  "author": {
+    "name": "NkAntony777"
+  },
+  "type": "commonjs",
+  "bin": {
+    "matlab-cli": "bin/matlab-cli.js",
+    "mcli": "bin/matlab-cli.js",
+    "matlab-cli-mcp": "bin/matlab-cli-mcp.js"
+  },
+  "engines": {
+    "node": ">=16"
+  },
+  "files": [
+    "bin/",
+    "matlab_cli/",
+    "schemas/",
+    "mfunctions/",
+    "docs/",
+    "docs/assets/brand/",
+    "README.md",
+    "LICENSE",
+    "NOTICE",
+    "CHANGELOG.md",
+    "CONTRACT.md",
+    "!**/__pycache__/**",
+    "!**/*.py[cod]",
+    "!**/*.egg-info/**",
+    "!**/.matlab-cli/**",
+    "!**/.pytest_cache/**",
+    "!**/.worktrees/**",
+    "!docs/assets/brand/demo.mp4",
+    "!docs/assets/brand/demo.cast",
+    "!docs/assets/brand/transcript.txt"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

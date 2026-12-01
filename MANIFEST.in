@@ -1,0 +1,27 @@
+# sdist 内容清单（wheel 由 [tool.setuptools.package-data] 决定）。
+#
+# 纪律：**sdist 必须能独立装出可用的包** ⇒ 随包数据目录（schemas/、mfunctions/、
+# matlab_cli/matlab/*.m）一个都不能少；测试与构建噪声一个都不能进。
+
+include README.md
+include CONTRACT.md
+include COVERAGE.md
+include DESIGN.md
+include LICENSE
+include NOTICE
+
+# 随包数据目录（事实源在仓库根；package-dir 映射进包内）
+recursive-include schemas *.json
+recursive-include mfunctions *.m *.json
+recursive-include matlab_cli *.m
+
+# 契约生成脚本（schemas/*.json 的事实源生成器）
+include tools/gen-schemas.py
+
+# 不进 sdist 的东西
+prune test
+prune artifacts
+prune .worktrees
+global-exclude *.py[cod]
+global-exclude __pycache__/*
+prune *.egg-info

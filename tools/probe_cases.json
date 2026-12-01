@@ -1,0 +1,128 @@
+{
+  "types": [
+    {
+      "case": "scalar_double",
+      "code": "42.0"
+    },
+    {
+      "case": "double_vec",
+      "code": "[1 2 3]"
+    },
+    {
+      "case": "double_mat",
+      "code": "magic(3)"
+    },
+    {
+      "case": "logical",
+      "code": "true"
+    },
+    {
+      "case": "int32",
+      "code": "int32(7)"
+    },
+    {
+      "case": "complex",
+      "code": "3 + 4i"
+    },
+    {
+      "case": "char_row",
+      "code": "'hello'"
+    },
+    {
+      "case": "char_col",
+      "code": "['a';'b']"
+    },
+    {
+      "case": "string_scalar",
+      "code": "\"hi\""
+    },
+    {
+      "case": "string_arr",
+      "code": "[\"a\",\"b\"]"
+    },
+    {
+      "case": "cell",
+      "code": "{1,'two',[3 4]}"
+    },
+    {
+      "case": "struct",
+      "code": "struct('a',1,'b','x')"
+    },
+    {
+      "case": "struct_arr",
+      "code": "struct('a',{1,2})"
+    },
+    {
+      "case": "empty",
+      "code": "[]"
+    },
+    {
+      "case": "func_handle",
+      "code": "@(x) x+1"
+    },
+    {
+      "case": "table",
+      "code": "table([1;2],['a';'b'],'VariableNames',{'n','s'})"
+    },
+    {
+      "case": "sym",
+      "code": "sym('x')"
+    },
+    {
+      "case": "nested_struct",
+      "code": "struct('inner',struct('k',1),'arr',[1 2])"
+    },
+    {
+      "case": "datetime",
+      "code": "datetime(2026,11,29)"
+    },
+    {
+      "case": "cell_of_struct",
+      "code": "{struct('a',1),struct('a',2)}"
+    },
+    {
+      "case": "categorical",
+      "code": "categorical({'a','b'})"
+    },
+    {
+      "case": "duration",
+      "code": "seconds(90)"
+    },
+    {
+      "case": "string_missing",
+      "code": "string(missing)"
+    }
+  ],
+  "errors": [
+    {
+      "case": "error_with_id",
+      "code": "error('my:code','boom %d', 7)"
+    },
+    {
+      "case": "error_plain",
+      "code": "error('plain boom')"
+    },
+    {
+      "case": "undefined_fn",
+      "code": "this_fn_does_not_exist_xyz(1)"
+    },
+    {
+      "case": "index_oob",
+      "code": "x = [1 2 3]; y = x(10);"
+    },
+    {
+      "case": "warn_only",
+      "code": "warning('my:warn','careful')"
+    }
+  ],
+  "console": [
+    {
+      "case": "cjk_disp",
+      "code": "disp(char([20013 25991 24402]))"
+    },
+    {
+      "case": "ascii_disp",
+      "code": "disp('ASCII_MARK')"
+    }
+  ]
+}

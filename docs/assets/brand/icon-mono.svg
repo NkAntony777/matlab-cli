@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- matlab-cli 图标 · 单色版（icon-mono.svg）
+     跟随 currentColor，用于终端 UI、单色印刷、favicon 灰度场景。 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"
+     role="img" aria-label="matlab-cli">
+  <g fill="none" stroke="currentColor" stroke-width="44"
+     stroke-linecap="round" stroke-linejoin="round">
+    <path d="M168 198 L252 268 L168 338"/>
+    <path d="M292 338 L360 338"/>
+  </g>
+  <circle cx="352" cy="182" r="30" fill="currentColor"/>
+</svg>

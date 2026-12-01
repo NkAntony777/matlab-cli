@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- matlab-cli favicon.svg · 16–32px 场景的简化标记
+     去掉内描边与渐变（16px 下渐变发灰、内描边发糊），只保留三笔几何：
+     折角 ">"、基线光标、引擎指示点。 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"
+     role="img" aria-label="matlab-cli">
+  <rect x="1" y="1" width="30" height="30" rx="7.5" fill="#111823"/>
+  <path d="M10.5 12 L15.75 16.75 L10.5 21.5" fill="none" stroke="#F4F7FA"
+        stroke-width="2.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M18.25 21.5 L22.5 21.5" fill="none" stroke="#F4F7FA"
+        stroke-width="2.75" stroke-linecap="round"/>
+  <circle cx="22" cy="11.375" r="1.875" fill="#9B8CFF"/>
+</svg>

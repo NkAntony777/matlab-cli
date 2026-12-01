@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- matlab-cli 图标 · 浅色背景变体（icon.svg）
+     几何语义：圆角方块 = 应用/容器；粗折角 ">" = 终端提示符；底部横杠 = 光标；
+     右上实心圆点 = 常驻引擎（daemon）在线指示。
+     纯矢量、无位图、无外链字体、不含任何第三方商标图形或品牌色。 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"
+     role="img" aria-labelledby="t d">
+  <title id="t">matlab-cli</title>
+  <desc id="d">终端提示符与常驻引擎指示点组成的几何标记</desc>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0.35" y2="1">
+      <stop offset="0" stop-color="#243040"/>
+      <stop offset="1" stop-color="#0C1117"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#A996FF"/>
+      <stop offset="1" stop-color="#6E5BF5"/>
+    </linearGradient>
+  </defs>
+
+  <!-- 底板 -->
+  <rect x="16" y="16" width="480" height="480" rx="118" fill="url(#tile)"/>
+  <rect x="17" y="17" width="478" height="478" rx="117" fill="none"
+        stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="1.5"/>
+
+  <!-- 终端提示符 ">" -->
+  <path d="M168 198 L252 268 L168 338" fill="none" stroke="#F4F7FA"
+        stroke-width="44" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- 光标 -->
+  <path d="M292 338 L360 338" fill="none" stroke="#F4F7FA"
+        stroke-width="44" stroke-linecap="round"/>
+
+  <!-- 常驻引擎在线指示点 -->
+  <circle cx="352" cy="182" r="30" fill="url(#accent)"/>
+</svg>
