@@ -621,7 +621,9 @@ class TestRecvIsLinear(_HomeBase):
         sender.start()
         t0 = time.perf_counter()
         cl.settimeout(60)
-        resp = cl.recv(65536)
+        # 必须读到完整响应行：只 recv 一个 64K chunk 就关 socket，会让仍在
+        # sendall 的发送线程在 Linux 上偶发 EBADF（CI 随机红）。
+        resp = daemon_backend._recv_line(cl)
         cost = time.perf_counter() - t0
         sender.join(60)
         cl.close()
@@ -653,7 +655,9 @@ class TestRecvIsLinear(_HomeBase):
 
     def test_client_recv_line(self):
         def handler(conn):
-            conn.recv(65536)
+            # 先完整 drain 请求再发响应；只读一个 chunk 会让客户端发送线程
+            # 在服务端提前关闭时收到 BrokenPipe/EBADF。
+            daemon_backend._recv_line(conn)
             conn.sendall(b'{"ok": true, "result": {"value": [' + b"1.5," * 2_000_000 + b'1.5]}}\n')
 
         resp, cost, _ = self._roundtrip(handler)

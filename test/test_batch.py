@@ -4,6 +4,7 @@
 import asyncio
 import json
 import os
+import time
 import unittest
 from unittest import mock
 
@@ -297,6 +298,11 @@ class TestBatchDaemonProtocol(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(execute_batch.call_count, 1)
         self.assertEqual(lock.entries, 1)
+        # 响应是在 with self._lock 内发送的：客户端收到时，服务端线程可能
+        # 还没执行 __exit__。等它真正退出，避免 Windows 调度下的竞态假红。
+        deadline = time.time() + 5
+        while lock.exits != 1 and time.time() < deadline:
+            time.sleep(0.01)
         self.assertEqual(lock.exits, 1)
         self.assertEqual(payload["provenance"]["batch_transport"], "daemon-batch")
         self.assertEqual([r["output"]["value"]["echo"]["a"]

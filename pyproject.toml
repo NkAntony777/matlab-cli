@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "matlab-cli"
-version = "1.8.0"
+version = "1.8.1"
 description = "让 Agent 与脚本以命令行方式可靠调用 MATLAB：能力可发现、结构化 JSON 输出、可判定退出码、低调用开销"
 readme = "README.md"
 requires-python = ">=3.10"

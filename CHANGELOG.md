@@ -14,6 +14,32 @@ Release numbering follows the contract in `matlab_cli/__init__.py`:
 
 Every entry below is traceable to a commit in this repository's history.
 
+## [1.8.1] - 2026-12-05
+
+Patch release for a Linux process-lifecycle defect that was fixed in the source
+tree after the 1.8.0 npm tarball had been built.
+
+### Fixed
+
+- **POSIX process state and image detection.** The 1.8.0 npm tarball contained
+  `matlab_cli/procstat.py` from before commit `bee6f22`. On Linux it lacked the
+  `/proc/<pid>/stat` zombie-state check and the `/proc/<pid>/comm` process-image
+  lookup. A zombie therefore still looked alive to `os.kill(pid, 0)`: asynchronous
+  jobs could remain `running` instead of being reconciled, `job cancel` could
+  report `JOB_CANCEL_FAILED` after a pointless wait, orphan MATLAB sessions were
+  not reaped (holding a single-user licence), and stale registry entries could
+  permanently exhaust `SESSION_LIMIT_EXCEEDED`. In minimal containers without
+  `procps`, the missing `/proc/<pid>/comm` fallback also made
+  `kill_pid(expect_image=...)` conservatively refuse to kill. 1.8.1 ships the
+  corrected `procstat.py` from `bee6f22`.
+
+### Verification (2026-12-05, Windows 10, Python 3.12.15)
+
+- Default profile: 978 passed, 60 skipped, 0 failed (1038 tests; 103 subtests).
+  The 60 skips are the same real-MATLAB / performance-guard gated tests as before.
+- `python tools/gen-schemas.py --check`: OK for all three schemas.
+- `git diff --check`: clean.
+
 ## [1.8.0] - 2026-12-04
 
 Feature expansion plus a reliability and safety hardening pass. Every change is

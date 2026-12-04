@@ -34,7 +34,12 @@ from . import support
 class HomeBase(unittest.TestCase):
     def setUp(self):
         self._old_home = os.environ.get("MATLAB_CLI_HOME")
-        os.environ["MATLAB_CLI_HOME"] = support.test_home()
+        # 每个用例独立 HOME：损坏登记表的 quarantine 备份会留在目录里，
+        # 共享 HOME 会让后一个用例看到上一个用例的 .corrupt-* 备份（CI 随机红）。
+        self._home = tempfile.mkdtemp(prefix="matlab-cli-concurrency-",
+                                      dir=support._tmp_root())
+        self.addCleanup(shutil.rmtree, self._home, True)
+        os.environ["MATLAB_CLI_HOME"] = self._home
         session_mod._save([])
 
     def tearDown(self):
