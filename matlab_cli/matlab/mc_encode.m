@@ -193,7 +193,9 @@ function [v, diag] = mc_enc_table(v, diag, kind)
     out.column_types = types;
     out.row_count = height(v);
     if strcmp(kind, 'timetable')
-        out.time = mc_enc(v.Time, diag);
+        % 时间列按 datetime/duration 规则编码，诊断同样要带回（以前只取了
+        % 第一个返回值，DATETIME_AS_STRING / DURATION_AS_STRING 被静默丢掉）
+        [out.time, diag] = mc_enc(v.Time, diag);
     end
     v = out;
     diag{end+1} = mkdiag('TABLE_AS_OBJECT', ...
@@ -230,26 +232,23 @@ function v = mc_enc_datetime(v)
     % （固定点校验）；④ 抛错/空串同样显式失败。全部映射为
     % mc:unsupported -> OUTPUT_TYPE_UNSUPPORTED（退出码 4），绝不静默丢值。
     fmt = 'yyyy-MM-dd''T''HH:mm:ss';
+    % 整个数组**一次**编码（以前逐元素 char() + 两次 lastwarn()：1e5 个时间戳
+    % 要几十万次解释器调用）；语义不变——任何 warning / 空串 / NaT 错编都显式失败。
+    strs = mc_enc_datetime_str(v, fmt);
+    mc_enc_datetime_verify(v, strs, fmt);
     if isscalar(v)
-        s = mc_enc_datetime_str(v, fmt);
-        mc_enc_datetime_verify(v, s, fmt);
-        v = s;
+        v = strs;
     else
-        strs = strings(1, numel(v));
-        for k = 1:numel(v)
-            strs(k) = mc_enc_datetime_str(v(k), fmt);
-        end
-        mc_enc_datetime_verify(v, strs, fmt);
         v = cellstr(strs);
     end
 end
 
-function s = mc_enc_datetime_str(d, fmt)
-    % 单元素编码。warning 捕获是关键：MATLAB 对坏格式记号**只 warning
+function strs = mc_enc_datetime_str(d, fmt)
+    % 编码。warning 捕获是关键：MATLAB 对坏格式记号**只 warning
     % 不报错**（这正是静默降级的入口），所以编码期间任何 warning 都算失败。
     try
         lastwarn('');
-        s = string(char(d, fmt));
+        strs = reshape(string(char(d, fmt)), 1, []);
     catch err
         error('mc:unsupported', ...
             'datetime 编码失败（char() 抛错，格式 ''%s''）：%s', ...
@@ -262,15 +261,22 @@ function s = mc_enc_datetime_str(d, fmt)
              'MATLAB 对坏格式只发 warning 不报错，放行它就是静默降级'], ...
             wmsg, fmt);
     end
-    if isempty(s) || strlength(s) == 0
+    if any(ismissing(strs) | strlength(strs) == 0)
         error('mc:unsupported', ...
             ['datetime 编码失败：格式 ''%s'' 对 %s 产出空字符串' ...
              '（MATLAB 对此只发 warning 不报错，属静默降级形态）'], ...
             fmt, class(d));
     end
-    if isnat(d) && ~strcmp(s, "NaT")
-        error('mc:unsupported', ...
-            'datetime 编码自校验失败：NaT 编码成 ''%s''', s);
+    nat = reshape(isnat(d), 1, []);
+    if any(nat)
+        % 整个数组一起 char() 时，NaT 会被**补空格**对齐到其它元素的宽度
+        % （'NaT                '）；逐元素转时不会。先去掉补齐再比对，并把输出
+        % 归一成 "NaT"（与以前的逐元素结果一致）。
+        if any(strtrim(strs(nat)) ~= "NaT")
+            error('mc:unsupported', ...
+                'datetime 编码自校验失败：NaT 编码成 ''%s''', strtrim(strs(find(nat, 1))));
+        end
+        strs(nat) = "NaT";
     end
 end
 
@@ -308,13 +314,11 @@ function mc_enc_datetime_verify(d, strs, fmt)
 end
 
 function v = mc_enc_duration(v)
+    % 整个数组一次 char()（以前逐元素循环），输出形状与以前一致（1xN）
+    strs = reshape(string(char(v)), 1, []);
     if isscalar(v)
-        v = string(char(v));
+        v = strs;
     else
-        strs = strings(1, numel(v));
-        for k = 1:numel(v)
-            strs(k) = string(char(v(k)));
-        end
         v = cellstr(strs);
     end
 end

@@ -38,10 +38,12 @@
   - `run` 命中这种能力 -> 退出码 4 + CAPABILITY_SIGNATURE_UNPARSABLE。
 """
 
+import copy
 import hashlib
 import json
 import os
 import re
+import time
 
 from .errors import CliError
 
@@ -97,38 +99,132 @@ def sha256_file(path):
     return h.hexdigest()
 
 
+def _read_source(path):
+    """一次读出 .m 的全部字节 -> (文本, sha256, 字节数)。
+
+    以前是"文本读一遍 + sha256_file 再整读一遍 + getsize 再 stat 一次"，
+    `list` 扫 3000 个文件就多出 3000 次整读与 3000 次 stat。
+    换行按文本模式的通用换行口径归一（`\\r\\n` / `\\r` -> `\\n`）。
+    """
+    with open(path, "rb") as f:
+        raw = f.read()
+    text = raw.decode("utf-8", errors="replace")
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text, hashlib.sha256(raw).hexdigest(), len(raw)
+
+
 def _join_continuations(source):
-    """把 `...` 续行接成一行，MATLAB 的函数头允许跨行。"""
-    lines = source.splitlines()
+    """把 `...` 续行接成一行，MATLAB 的函数头允许跨行。
+
+    ⚠️ 只有**代码里**的 `...` 才是续行符。MATLAB 把 `% comment...` 整行当注释、
+    **不续行**。以前这里先判"行尾是不是 `...`"再考虑注释 ⇒ 方法体末尾一行以
+    `...` 结尾的注释会把下一行（常常正是 `end`）吞进注释 ⇒
+    `parse_class_methods` 的作用域栈不弹，该类后面的方法**全部静默丢失**
+    （实测 `['f','g']` 变成 `['f']`）。
+
+    续行符**之后**的文字（`x = 1 + ... 说明`）按 MATLAB 语义一并丢掉；
+    续行段只拼去注释后的代码。非续行的行**原样保留**（docstring 靠它们）。
+    """
     out = []
-    buf = ""
-    for line in lines:
-        stripped = line.rstrip()
-        if buf:
-            buf += " " + stripped.strip()
+    buf = None        # 正在拼接的续行段（None = 当前不在续行里）
+    for raw in source.splitlines():
+        code = _strip_comment(raw)
+        cut = _find_continuation(code)
+        if buf is None:
+            # 续行段的首行：只留续行符之前的部分（它后面只可能是说明文字）
+            buf = (code[:cut].rstrip() if cut >= 0 else raw.rstrip())
         else:
-            buf = stripped
-        if buf.rstrip().endswith("..."):
-            buf = buf.rstrip()[:-3]
+            buf += " " + (code[:cut].rstrip() if cut >= 0 else code.rstrip()).strip()
+        if cut >= 0:
             continue
         out.append(buf)
-        buf = ""
-    if buf:
+        buf = None
+    if buf is not None:
         out.append(buf)
     return out
 
 
+def _find_continuation(code):
+    """代码里第一个不在字符串里的 `...` 的下标；没有续行符 -> -1。"""
+    i, n = 0, len(code)
+    prev = ""
+    while i < n:
+        ch = code[i]
+        if ch == "." and code.startswith("...", i) and prev != ".":
+            return i
+        if ch == "'" and not (prev and (prev.isalnum() or prev in "_)]}.'")):
+            i += 1
+            while i < n:
+                if code[i] == "'":
+                    if i + 1 < n and code[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            prev = "'"
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if code[i] == '"':
+                    if i + 1 < n and code[i + 1] == '"':
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            prev = '"'
+            continue
+        if not ch.isspace():
+            prev = ch
+        i += 1
+    return -1
+
+
 def _strip_comment(line):
-    """去掉行尾 `%` 注释（不在引号里的才算）。"""
-    in_s = False
-    in_d = False
-    for i, ch in enumerate(line):
-        if ch == "'" and not in_d:
-            in_s = not in_s
-        elif ch == '"' and not in_s:
-            in_d = not in_d
-        elif ch == "%" and not in_s and not in_d:
+    """去掉行尾 `%` 注释（不在引号里的才算）。
+
+    `'` 在 MATLAB 里有双重身份：紧跟标识符 / `)` `]` `}` `.` `'` 之后的是
+    **转置运算符**，其余位置才是字符向量的开头。以前一律当成引号开关 ⇒
+    `y = x'; % 注释` 里的 `%` 被当成"在字符串里"而不被剥掉，注释文本混进
+    代码视图（续行判定、`end` 判定都会被带偏）。现在：判定为开引号才扫到
+    闭合引号（`''` 是转义），是转置就当普通符号过去。
+    """
+    i, n = 0, len(line)
+    prev = ""
+    while i < n:
+        ch = line[i]
+        if ch == "%":
             return line[:i]
+        if ch == "'" and not (prev and (prev.isalnum() or prev in "_)]}.'")):
+            i += 1
+            while i < n:
+                if line[i] == "'":
+                    if i + 1 < n and line[i + 1] == "'":
+                        i += 2          # ''：字符串里的转义引号
+                        continue
+                    i += 1
+                    break
+                i += 1
+            prev = "'"
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if line[i] == '"':
+                    if i + 1 < n and line[i + 1] == '"':
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            prev = '"'
+            continue
+        if not ch.isspace():
+            prev = ch
+        i += 1
     return line
 
 
@@ -201,14 +297,16 @@ def _signature_from_header(header):
     return {"name": m.group("name"), "outputs": outputs, "params": params}
 
 
-def parse_signature(source):
+def parse_signature(source, lines=None):
     """解析 .m 文件的函数头。
 
+    :param lines: 已算好的 `_join_continuations(source)`；None = 现算。
     :return: 成功 -> dict{name, outputs, params, params_declared}；
              文件里没有 function 头 -> None；
              有 function 头但解析不出 -> 抛 CAPABILITY_SIGNATURE_UNPARSABLE。
     """
-    lines = _join_continuations(source)
+    if lines is None:
+        lines = _join_continuations(source)
     func_idx = _find_function_header(lines)
     if func_idx is None:
         return None  # 没有 function 头 -> 这是脚本，不是错误
@@ -276,9 +374,10 @@ def _parse_arguments_block(lines, func_idx):
     return declared
 
 
-def parse_docstring(source, func_idx):
+def parse_docstring(source, func_idx, lines=None):
     """取 docstring 首行：紧跟函数头之后的连续 `%` 注释块的第一行。"""
-    lines = _join_continuations(source)
+    if lines is None:
+        lines = _join_continuations(source)
     start = 0
     for idx, raw in enumerate(lines):
         code = _strip_comment(raw).strip()
@@ -466,7 +565,7 @@ def _method_is_public(rec):
     return True
 
 
-def parse_class_methods(source):
+def parse_class_methods(source, lines=None):
     """解析 classdef 文件里的方法。
 
     :return: {"class_name": 类名或 None,
@@ -476,7 +575,8 @@ def parse_class_methods(source):
              方法头解析不出来 -> 该方法 signature=None + signature_error
              （**不静默跳过**）。
     """
-    lines = _join_continuations(source)
+    if lines is None:
+        lines = _join_continuations(source)
     class_name = None
     methods = []
     stack = []
@@ -596,6 +696,113 @@ def default_registry_path(cap_dir):
     return os.path.join(cap_dir, "capabilities.json")
 
 
+#: `scan_dir` 结果缓存（落在状态目录，跨进程复用）。
+#: 键 = (绝对 root, recursive)，值 = {"signature": [[path, mtime_ns, size]...],
+#: "entries": [...]}。签名全等才复用 ⇒ 增删改任何一个 .m 都必然失效。
+#: 实测 3000 个 .m 全量扫 ~375 ms，只 stat 签名 ~40 ms。
+_SCAN_CACHE_VERSION = 1
+_SCAN_CACHE_FILE = "cap-scan-cache.json"
+#: 只有 mtime 早于这个窗口的文件才敢进签名（同 `_CAP_FP_RACY_SEC` 的理由）：
+#: 时间戳粒度有限（Windows 系统时钟 15.6 ms、FAT 2 s），"刚写完的文件"若进缓存，
+#: 同尺寸的改写可能落在同一粒度里 ⇒ 永久漏检。有任何文件"太新"就整根目录不缓存。
+_SCAN_CACHE_RACY_SEC = 2.0
+_SCAN_CACHE = None
+
+
+def _scan_cache_path():
+    try:
+        from . import session
+        return os.path.join(session.state_dir(), _SCAN_CACHE_FILE)
+    except Exception:
+        return None
+
+
+def _load_scan_cache():
+    """读缓存；缺失/损坏/版本不符一律当空（**绝不报错**），由调用方重算。"""
+    global _SCAN_CACHE
+    if _SCAN_CACHE is not None:
+        return _SCAN_CACHE
+    roots = {}
+    path = _scan_cache_path()
+    if path:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if (isinstance(data, dict)
+                    and data.get("version") == _SCAN_CACHE_VERSION
+                    and isinstance(data.get("roots"), dict)):
+                roots = data["roots"]
+        except (OSError, ValueError):
+            roots = {}
+    _SCAN_CACHE = roots
+    return roots
+
+
+def _save_scan_cache():
+    path = _scan_cache_path()
+    if not path or _SCAN_CACHE is None:
+        return
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = "%s.%d.tmp" % (path, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"version": _SCAN_CACHE_VERSION, "roots": _SCAN_CACHE},
+                      f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _cap_file_stats(root, recursive):
+    """按 scan_dir 的同一遍历口径产出 [(path, mtime_ns, size)]。"""
+    out = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        if not recursive:
+            dirnames[:] = [d for d in dirnames if d.startswith("+")]
+        for fn in sorted(filenames):
+            if not fn.endswith(".m"):
+                continue
+            path = os.path.join(dirpath, fn)
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            out.append((path, st.st_mtime_ns, st.st_size))
+    return out
+
+
+def _scan_dir_raw(root, recursive):
+    """扫目录产出**未合并注册表**的能力条目（带签名缓存）。"""
+    stats = _cap_file_stats(root, recursive)
+    signature = [[p, m, s] for p, m, s in stats]
+    now = time.time()
+    stable = all(now - m / 1e9 > _SCAN_CACHE_RACY_SEC for _, m, _ in stats)
+    key = "%s|%d" % (os.path.normcase(os.path.abspath(root)),
+                     1 if recursive else 0)
+    if stable:
+        hit = _load_scan_cache().get(key)
+        if isinstance(hit, dict) and hit.get("signature") == signature:
+            entries = hit.get("entries")
+            if isinstance(entries, list):
+                return copy.deepcopy(entries)
+    caps = []
+    for path, _, _ in stats:
+        try:
+            source, digest, size = _read_source(path)
+        except OSError:
+            continue
+        caps.extend(_capabilities_from_source(path, root, source, digest, size))
+    if stable:
+        # 缓存里必须存**副本**：调用方（scan_dir 的 `_merge_registry`）会原地
+        # 改写返回的条目，存同一批对象等于把本次的注册表内容焊进缓存 ——
+        # 之后不带注册表（或换了注册表）的调用会拿到上一轮的 docstring /
+        # outputs / toolboxes，且会被下一次 `_save_scan_cache` 落盘扩散。
+        _load_scan_cache()[key] = {"signature": signature,
+                                   "entries": copy.deepcopy(caps)}
+        _save_scan_cache()
+    return caps
+
+
 def scan_dirs(roots, registry=None, shallow=()):
     # 扫描**多个**能力目录（结果按 id + 路径排序；同一文件只留一份）
     if isinstance(roots, str):
@@ -607,7 +814,12 @@ def scan_dirs(roots, registry=None, shallow=()):
         # 其余目录**递归扫**（显式 --cap-dir 与注册目录都该递归）
         rec = root not in (shallow or ())
         for cap in scan_dir(root, registry, recursive=rec):
-            key = (cap.get("id"), os.path.abspath(cap.get("file") or ""))
+            # 去重键必须**折叠大小写与符号链接**：Windows 上 `C:\caps` 与
+            # `c:\caps`（或经 junction/symlink 到达的同一目录）是同一个文件，
+            # 改前用裸 abspath ⇒ 同一能力被列两次，还会被误报成
+            # DUPLICATE_CAPABILITY_ID（"出现在多个文件"）。
+            key = (cap.get("id"),
+                   os.path.normcase(os.path.realpath(cap.get("file") or "")))
             if key in seen:
                 continue
             seen.add(key)
@@ -630,26 +842,9 @@ def scan_dir(root, registry=None, recursive=True):
     if not root or not os.path.isdir(root):
         return caps
     reg_caps = (registry or {}).get("capabilities") or {}
-    seen_ids = {}
-    for dirpath, dirnames, filenames in os.walk(root):
-        if not recursive:
-            dirnames[:] = [d for d in dirnames if d.startswith("+")]
-        for fn in sorted(filenames):
-            if not fn.endswith(".m"):
-                continue
-            path = os.path.join(dirpath, fn)
-            try:
-                with open(path, "r", encoding="utf-8", errors="replace") as f:
-                    source = f.read()
-            except OSError:
-                continue
-            for entry in _capabilities_from_source(path, root, source):
-                reg = reg_caps.get(entry["id"]) if entry["id"] else None
-                if reg:
-                    entry = _merge_registry(entry, reg)
-                if entry["id"]:
-                    seen_ids.setdefault(entry["id"], []).append(entry["file"])
-                caps.append(entry)
+    for entry in _scan_dir_raw(root, recursive):
+        reg = reg_caps.get(entry["id"]) if entry["id"] else None
+        caps.append(_merge_registry(entry, reg) if reg else entry)
     caps.sort(key=lambda c: (c["id"] or "", c["relpath"]))
     return caps
 
@@ -681,7 +876,7 @@ def _qualified(ns, name):
     return "%s.%s" % (ns, name) if ns else name
 
 
-def _base_entry(path, root):
+def _base_entry(path, root, digest=None, size=None):
     return {
         "id": None,
         "file": os.path.abspath(path),
@@ -691,8 +886,8 @@ def _base_entry(path, root):
         "signature": None,
         "signature_error": None,
         "docstring": None,
-        "sha256": sha256_file(path),
-        "bytes": os.path.getsize(path),
+        "sha256": sha256_file(path) if digest is None else digest,
+        "bytes": os.path.getsize(path) if size is None else size,
         "toolboxes": None,
         "params": [],
         "outputs": [],
@@ -712,24 +907,24 @@ def _is_classdef(lines):
     return False
 
 
-def _plain_capability(path, root, source, lines, ns):
+def _plain_capability(path, root, source, lines, ns, digest=None, size=None):
     """普通 .m 文件 -> 一个能力条目（function / script / package_function）。"""
-    entry = _base_entry(path, root)
+    entry = _base_entry(path, root, digest, size)
     entry["package"] = ns or None
     base = os.path.splitext(os.path.basename(path))[0]
     func_idx = _find_function_header(lines)
     if func_idx is None:
         entry["kind"] = KIND_SCRIPT
         entry["id"] = _qualified(ns, base)
-        entry["docstring"] = parse_docstring(source, None)
+        entry["docstring"] = parse_docstring(source, None, lines)
         return entry
     try:
-        sig = parse_signature(source)
+        sig = parse_signature(source, lines)
     except CliError as e:
         entry["kind"] = KIND_PACKAGE_FUNCTION if ns else KIND_FUNCTION
         entry["id"] = _qualified(ns, base)
         entry["signature_error"] = {"code": e.code, "message": e.message, "hint": e.hint}
-        entry["docstring"] = parse_docstring(source, func_idx)
+        entry["docstring"] = parse_docstring(source, func_idx, lines)
         return entry
     entry["kind"] = KIND_PACKAGE_FUNCTION if ns else KIND_FUNCTION
     entry["id"] = _qualified(ns, sig["name"])
@@ -741,20 +936,20 @@ def _plain_capability(path, root, source, lines, ns):
     entry["params"] = list(sig["params"])
     entry["outputs"] = list(sig["outputs"])
     entry["params_declared"] = sig["params_declared"]
-    entry["docstring"] = parse_docstring(source, func_idx)
+    entry["docstring"] = parse_docstring(source, func_idx, lines)
     box = _toolboxes_from_declared(sig["params_declared"])
     if box:
         entry["toolboxes"] = box
     return entry
 
 
-def _class_capabilities(path, root, source, lines, ns):
+def _class_capabilities(path, root, source, lines, ns, digest=None, size=None):
     """classdef 文件 -> 每个公开方法一个能力条目。"""
-    parsed = parse_class_methods(source)
+    parsed = parse_class_methods(source, lines)
     class_name = parsed["class_name"]
     entries = []
     if not class_name:
-        entry = _base_entry(path, root)
+        entry = _base_entry(path, root, digest, size)
         entry["kind"] = KIND_METHOD
         entry["package"] = ns or None
         entry["id"] = _qualified(ns, os.path.splitext(os.path.basename(path))[0])
@@ -769,7 +964,7 @@ def _class_capabilities(path, root, source, lines, ns):
     for rec in parsed["methods"]:
         if not _method_is_public(rec):
             continue
-        entry = _base_entry(path, root)
+        entry = _base_entry(path, root, digest, size)
         entry["kind"] = KIND_METHOD
         entry["package"] = ns or None
         entry["class"] = full_class
@@ -802,7 +997,7 @@ def _class_capabilities(path, root, source, lines, ns):
     return entries
 
 
-def _capabilities_from_source(path, root, source):
+def _capabilities_from_source(path, root, source, digest=None, size=None):
     """一个 .m 文件 -> 能力条目列表。
 
     - classdef 文件 -> 每个公开方法一条（kind=method）；
@@ -811,8 +1006,8 @@ def _capabilities_from_source(path, root, source):
     lines = _join_continuations(source)
     ns = _package_namespace(path, root)
     if _is_classdef(lines):
-        return _class_capabilities(path, root, source, lines, ns)
-    return [_plain_capability(path, root, source, lines, ns)]
+        return _class_capabilities(path, root, source, lines, ns, digest, size)
+    return [_plain_capability(path, root, source, lines, ns, digest, size)]
 
 
 def _merge_registry(entry, reg):
@@ -843,10 +1038,10 @@ def signature_errors(caps):
     return [c for c in caps if c.get("signature_error")]
 
 
-def _entries_for_file(path, root, source, reg_caps):
+def _entries_for_file(path, root, source, reg_caps, digest=None, size=None):
     """一个 .m 文件 -> 能力条目列表（classdef 会有多条：每个公开方法一条）。"""
     out = []
-    for entry in _capabilities_from_source(path, root, source):
+    for entry in _capabilities_from_source(path, root, source, digest, size):
         reg = reg_caps.get(entry["id"]) if entry.get("id") else None
         if reg:
             entry = _merge_registry(entry, reg)
@@ -896,12 +1091,12 @@ def find_capability(roots, name, registry=None, shallow=()):
             if not os.path.isfile(direct):
                 continue
             try:
-                with open(direct, "r", encoding="utf-8", errors="replace") as f:
-                    source = f.read()
+                source, digest, size = _read_source(direct)
             except OSError:
                 continue
             try:
-                entries = _entries_for_file(direct, root, source, reg_caps)
+                entries = _entries_for_file(direct, root, source, reg_caps,
+                                            digest, size)
             except CliError:
                 entries = []
             for entry in entries:

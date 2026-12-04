@@ -69,11 +69,14 @@ _ERR_TABLE = {
     "INPUT_TOO_LARGE": (
         3, "入参超过大小上限",
         "把数据分块传（每块单独调用），或调大配置里的 max_arg_bytes；"
-        "上限与实测的规模边界见 CONTRACT.md `4.3", False),
+        "上限与实测的规模边界见 CONTRACT.md §9.4", False),
     "INPUT_TYPE_UNSUPPORTED": (
         3, "输入类型不在 JSON↔MATLAB 映射表的支持范围内",
-        "查 `matlab-cli schema --type-mapping` 看该类型的支持级别；"
+        "查 `matlab-cli schema --what type-mapping` 看该类型的支持级别；"
         "不支持的类型必须显式改造，不能静默降级", False),
+    "JOB_NOT_FOUND": (
+        3, "没有这个作业",
+        "作业 id 由 `matlab-cli job submit` 返回；跑 `matlab-cli job list` 看已提交的作业", False),
 
     # ---- 4 能力或后端不可用 ----
     "CAPABILITY_UNAVAILABLE": (
@@ -83,14 +86,18 @@ _ERR_TABLE = {
         4, "能力依赖缺失", "安装缺失的工具箱或依赖后重试", True),
     "OUTPUT_TOO_LARGE": (
         4, "回包超过大小上限",
-        "把结果分块取回（每次取一段），或让能力把大数据写成文件、"
-        "使用 artifacts 契约取回（role+sha256 可判定）；"
+        "让能力把大数据写成文件、用 artifacts 契约取回（role+sha256 可判定），"
+        "或在能力里自己把结果分块、只回传需要的子集（本 CLI 没有回包分页原语）；"
         "确需更大回包可调大配置里的 max_response_bytes；"
         "上限口径见 CONTRACT.md 9.8", False),
     "OUTPUT_TYPE_UNSUPPORTED": (
         4, "输出类型不在 JSON↔MATLAB 映射表的支持范围内",
         "查 `matlab-cli schema --what type-mapping` 看该类型的支持级别；"
         "不支持的类型必须显式改造，不能静默降级", False),
+    "OUTPUT_WRITE_FAILED": (
+        4, "--out-file 结果落盘失败",
+        "确认目标目录存在且可写、磁盘没满；信封里的 output 仍是完整结果，"
+        "可改用 stdout 或换一个 --out-file 路径重取", False),
     "CAPABILITY_SIGNATURE_UNPARSABLE": (
         4, "无法解析 .m 函数签名",
         "把函数头改成一行式 `function out = name(a, b)`，或用能力注册表显式声明签名", False),
@@ -101,6 +108,18 @@ _ERR_TABLE = {
         4, "共享会话不可用", "跑 `matlab-cli session list` 看现存会话；必要时 `session start --detached`", False),
     "SESSION_LIMIT_EXCEEDED": (
         4, "会话数超过上限", "本机单用户许可只允许有限个并发会话；先 `session stop` 掉闲置会话", False),
+    "JOB_LIMIT_EXCEEDED": (
+        4, "在跑的作业数超过上限",
+        "先 `matlab-cli job cancel <id>` 或等它们跑完；"
+        "上限可用 <状态目录>/config.json 的 max_active_jobs 调整", False),
+    "JOB_RESULT_UNAVAILABLE": (
+        4, "作业结果还拿不到",
+        "作业还在跑：先 `matlab-cli job status <id>`，或用 `--wait <秒>` 等它结束；"
+        "state=lost/cancelled 时结果根本不存在，看 `worker.log` 排查后重新提交", False),
+    "JOB_CANCEL_FAILED": (
+        4, "作业没能取消",
+        "worker 进程杀不掉（镜像名核对不上/权限不足）；"
+        "确认 `output.pid` 指向的进程后手动结束它，再重新提交", False),
 
     # ---- 1 MATLAB 运行期错误 ----
     "RUNTIME_ERROR": (
@@ -108,6 +127,10 @@ _ERR_TABLE = {
     "ARTIFACT_MISSING": (
         1, "能力声明的 artifact 文件不存在",
         "确认能力函数真的写出了该文件；`error.path` 是声明的路径", False),
+    "ARTIFACT_OUTSIDE_ROOT": (
+        1, "artifact 路径越出允许的根目录",
+        "artifact 只能落在 --artifact-dir / 工作目录 / 能力目录 / 系统临时目录内；"
+        "确实要读别处就显式加 --artifact-allow-outside", False),
 
     # ---- 5 内部错误 ----
     "INTERNAL_ERROR": (5, "内部错误", "加 `--debug` 重跑，堆栈会写到 stderr", True),
@@ -136,7 +159,8 @@ ERR_CODES = {
 class CliError(Exception):
     """业务错误：code 必须在 ERR_CODES 里登记，exit 由表推导。"""
 
-    def __init__(self, code, message=None, path=None, hint=None, detail=None):
+    def __init__(self, code, message=None, path=None, hint=None, detail=None,
+                 retry_safe=False):
         entry = ERR_CODES.get(code)
         summary = entry["summary"] if entry else "内部错误"
         super().__init__(message or summary)
@@ -145,6 +169,13 @@ class CliError(Exception):
         self.path = path
         self.hint = hint if hint is not None else (entry["hint"] if entry else None)
         self.detail = detail
+        #: 这次失败时，**请求是否确定还没有送达能力**。
+        #:
+        #: 只有 True 时编排层才允许自动重放 / 降级重试。默认 False —— 因为
+        #: 一旦请求已经发出，重放就会**重复副作用**（文件写入、外部调用），
+        #: 并把第一次那个不确定的结果掩盖掉。宁可显式报"结果不确定"，
+        #: 也绝不替调用方偷偷再跑一遍。
+        self.retry_safe = bool(retry_safe)
 
     @property
     def exit_code(self):

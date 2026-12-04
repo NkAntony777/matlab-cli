@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / py${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    # 没有上限的话，一个挂住的测试要等 GitHub 默认的 6 小时才判超时。
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: 安装（核心 + 测试依赖）
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[test]" pytest-timeout
+
+      # 契约是唯一事实源：改了 errors.py / types.py / envelope.py 却忘了重生成
+      # schemas/*.json ⇒ 这里立刻红（本地也有同一条命令可复跑）。
+      - name: 契约与实现一致（schema 未漂移）
+        run: python tools/gen-schemas.py --check
+
+      # 默认不启动 MATLAB：真 MATLAB 的用例由 MATLAB_CLI_REAL_TESTS=1 把关，
+      # CI 上没有 MATLAB/许可，跑不了也不该跑。
+      #
+      # -u：stdout 不缓冲 ⇒ 日志里能实时看到进度（pytest 每凑满一行才换行 flush，
+      #     块缓冲下挂住时什么都看不到）。
+      # --timeout-method=thread：单测挂住超过 180 秒时，先把**所有线程的栈**打出来
+      #     再退出 ⇒ 挂点直接可读；代价是整个测试进程结束（挂住时本来也没有后续结果）。
+      - name: 全量单测
+        run: python -u -m pytest test -q -p no:cacheprovider --timeout=180 --timeout-method=thread

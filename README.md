@@ -21,7 +21,7 @@
 
 - **能力可发现** —— `matlab-cli list` 把当前目录、已登记目录与随包示例里的 `.m` 函数、脚本、包函数、类方法列成一张清单，带签名、docstring、源码指纹与工具箱依赖。
 - **结构化 JSON 输出** —— 所有命令、所有出口（CLI 与 MCP）都输出**同一个信封**：`ok` / `schema_version` / `type` / `provider` / `input` / `output` / `warnings` / `error` / `provenance`。机器通道恒为严格合法 JSON。
-- **可判定退出码** —— 失败时一定带**稳定错误码 + 一句「你接下来该做什么」的 hint**，不只是一段人类文本。29 个错误码到 7 个退出码的映射是冻结的。
+- **可判定退出码** —— 失败时一定带**稳定错误码 + 一句「你接下来该做什么」的 hint**，不只是一段人类文本。35 个错误码到 7 个退出码的映射是冻结的。
 - **默认就快** —— 第一次调用自动拉起一个常驻 MATLAB 会话（幂等、并发安全），之后每次调用附着上去，**快路径中位 332.23 ms**（本机基线，见下文「性能」）。不必手动 `session start`。
 
 完整契约见 [CONTRACT.md](./CONTRACT.md)，能力覆盖矩阵见 [COVERAGE.md](./COVERAGE.md)。
@@ -42,9 +42,9 @@ matlab-cli 把这三件事各收成一个机制：**UTF-8 文件通道**（数�
 
 | 需求 | 说明 |
 |---|---|
-| Python >= 3.9 | 启动器会自己找（`MATLAB_CLI_PYTHON` → `python3` → `python` → `py -3`）；找不到会给出安装指引，**不会自动安装**。 |
+| Python >= 3.10 | 启动器会自己找（`MATLAB_CLI_PYTHON` → `python3` → `python` → `py -3`）；找不到会给出安装指引，**不会自动安装**。 |
 | MATLAB + 许可 | 只有真正执行 MATLAB 代码才需要。装没装、有没有许可，`matlab-cli doctor` 一条命令问清楚。 |
-| Python 依赖 `mcp`、`jsonschema` | 核心命令（doctor / list / run / script / session / bench / schema）**只用标准库**，不装也能跑。缺哪个，启动器会打印**逐条可复制的 pip 命令**；同样**不会自动安装**。只有 MCP 出口（`matlab-cli-mcp`）真的需要 `mcp`，那里缺包会直接失败。 |
+| Python 依赖 `mcp` | 核心命令（doctor / list / run / script / session / bench / schema）**只用标准库**，不装也能跑。缺哪个，启动器会打印**逐条可复制的 pip 命令**；同样**不会自动安装**。只有 MCP 出口（`matlab-cli-mcp`）真的需要 `mcp`，那里缺包会直接失败。`jsonschema` 只是测试用的（`pip install 'matlab-cli[test]'`），运行时不需要。 |
 
 ### 安装
 
@@ -189,6 +189,8 @@ python tools/measure-batch.py --n 10
 
 退出码（**冻结**，与 `schemas/error-codes.json` 逐字一致）：
 
+> 信封默认按 2 空格缩进；紧凑形态超过 256 KB 的大信封改为**单行紧凑 JSON**（同一份合法 JSON、同一个 schema，CLI 与 MCP 输出仍逐字相同）。
+
 | 码 | 含义 |
 |---|---|
 | 0 | 成功 |
@@ -207,12 +209,13 @@ matlab-cli schema --what errors         # 退出码 + 错误码字典
 matlab-cli schema --what type-mapping   # JSON↔MATLAB 类型映射表（30 条）
 ```
 
-### 错误码表（29 个）
+### 错误码表（35 个）
 
 ```
 | 错误码 | 退出码 | 含义 |
 |---|---|---|
 | ARTIFACT_MISSING | 1 | 能力声明的 artifact 文件不存在 |
+| ARTIFACT_OUTSIDE_ROOT | 1 | artifact 路径越出允许的根目录 |
 | BACKEND_UNAVAILABLE | 4 | 执行后端不可用 |
 | CAPABILITY_DEPENDENCY_MISSING | 4 | 能力依赖缺失 |
 | CAPABILITY_SIGNATURE_UNPARSABLE | 4 | 无法解析 .m 函数签名 |
@@ -226,8 +229,13 @@ matlab-cli schema --what type-mapping   # JSON↔MATLAB 类型映射表（30 条
 | INPUT_TOO_LARGE | 3 | 入参超过大小上限 |
 | INPUT_TYPE_UNSUPPORTED | 3 | 输入类型不在 JSON↔MATLAB 映射表的支持范围内 |
 | INTERNAL_ERROR | 5 | 内部错误 |
+| JOB_CANCEL_FAILED | 4 | 作业没能取消 |
+| JOB_LIMIT_EXCEEDED | 4 | 在跑的作业数超过上限 |
+| JOB_NOT_FOUND | 3 | 没有这个作业 |
+| JOB_RESULT_UNAVAILABLE | 4 | 作业结果还拿不到 |
 | OUTPUT_TOO_LARGE | 4 | 回包超过大小上限 |
 | OUTPUT_TYPE_UNSUPPORTED | 4 | 输出类型不在 JSON↔MATLAB 映射表的支持范围内 |
+| OUTPUT_WRITE_FAILED | 4 | `--out-file` 结果落盘失败 |
 | RUNTIME_ERROR | 1 | MATLAB 运行期错误 |
 | SESSION_LIMIT_EXCEEDED | 4 | 会话数超过上限 |
 | SESSION_QUEUE_TIMEOUT | 6 | 等待共享会话的许可排队超时 |
@@ -248,14 +256,57 @@ matlab-cli schema --what type-mapping   # JSON↔MATLAB 类型映射表（30 条
 | 命令 | 用途 |
 |---|---|
 | `doctor` | 环境自检：MATLAB 路径/版本/许可/冷启动耗时/后端可用性/会话状态；`--surface` 另报 13 个能力域 |
-| `list` | 能力发现：列出可调用的 `.m` 函数与脚本（含签名、docstring、源码指纹、工具箱依赖） |
-| `run` | 调用能力：`run <fn> --args '<json>'`；`--batch`/`--batch-file` 批量；`--expr` 跑任意代码；`--set` 写工作区 |
+| `list` | 能力发现：列出可调用的 `.m` 函数与脚本（含签名、docstring、源码指纹、工具箱依赖）；`--filter` 过滤、`--limit`/`--offset` 分页 |
+| `describe` | 单个能力的完整说明：`describe <id>`（签名/参数类型/输出/docstring/来源/sha256 + 可直接复制的调用骨架） |
+| `run` | 调用能力：`run <fn> --args '<json>'`；`--batch`/`--batch-file` 批量；`--expr`/`--expr-file` 跑任意代码；`--set` 写工作区 |
 | `script` | 运行 `.m` 脚本：`script <file.m> [--capture-workspace]` |
+| `job` | 异步长作业：`submit <fn> --args '<json>'` 立刻返回作业 id，之后 `status｜result｜cancel｜list｜purge` |
 | `session` | 常驻共享会话：`list｜start｜stop｜restart｜gc｜status` |
 | `bench` | 实测冷启动 vs 热调用延迟 |
 | `schema` | 导出机器可读契约：`schema [--what envelope｜errors｜type-mapping｜all]` |
 
 常用选项：`--backend`（`auto｜engine｜batch｜runmat｜fake`）、`--timeout`、`--queue-timeout`、`--cap-dir`、`--matlab`、`--keep-workspace`、`--idle-timeout`、`--strict`、`--human`（人读输出，`--text` 是别名）。
+
+### 结果落盘与大代码量输入
+
+```bash
+# 长代码走文件，避免 shell 引号地狱（与 --expr 互斥）
+matlab-cli run --expr-file ./analysis.m
+
+# 只查一个能力怎么调，不必拉全量 list
+matlab-cli describe add_numbers
+
+# 能力太多时先过滤再分页（output.total=过滤后的总数，output.count=本页条数）
+matlab-cli list --filter signal --limit 20 --offset 40
+
+# 把结果原子写盘：envelope（默认）/ output / value 三种粒度
+matlab-cli run add_numbers --args '{"a":1,"b":2}' --out-file ./result.json --out-format value
+```
+
+`--out-file` 写不进去**绝不静默**：成功调用降级成 `OUTPUT_WRITE_FAILED`（退出码 4）但 `output` 仍是完整结果；本来就失败的调用保留原错误码，只在 `warnings` 里追加 `OUTPUT_WRITE_FAILED`（与错误码同名，同一件事不出现第二种拼法）。
+
+### 长作业（异步 job）
+
+`run --timeout` 是软超时——MATLAB 侧照样跑完，长任务只能被 CLI 进程陪着阻塞。`job` 把「提交」和「取结果」拆成两次调用：
+
+```bash
+# 提交：参数面与 run 相同，立刻返回 output.job_id
+matlab-cli job submit fit_model --args-file ./big_args.json
+
+# 跟进：状态 / 取结果（--wait 最多等这么多秒）/ 取消 / 列表 / 清理已结束的
+matlab-cli job status <id>
+matlab-cli job result <id> --wait 600
+matlab-cli job cancel <id>
+matlab-cli job list
+matlab-cli job purge
+```
+
+- 执行体是脱离终端的 worker 进程，走的是**同一条** `run` 实现：`job result` 回放那次调用的原信封（`ok`/`error`/退出码与同步调用一致，作业信息只进 `input.job_id` 与 `provenance`）。
+- 状态机 `starting → running → succeeded｜failed｜cancelled｜lost`；worker 没了却没留结果就是 `lost`，**不会永远停在 running**。
+- 还在跑时 `job result` 报 `JOB_RESULT_UNAVAILABLE`（退出码 4），**不会编一个空结果**。
+- `job cancel` 先核对进程镜像再杀（pid 被复用时宁可漏杀也不误杀），杀不掉是 `JOB_CANCEL_FAILED`。
+- 在跑作业数有上限（`<状态目录>/config.json` 的 `max_active_jobs`，默认 8），超限即 `JOB_LIMIT_EXCEEDED`。
+- 用法错与入参体检在**提交前**就判掉（不留下注定失败的作业）；`--expr-file` 的代码在提交那一刻读入，之后改文件不影响已提交的作业。
 
 ## Agent 与脚本用法
 
@@ -297,13 +348,15 @@ matlab-cli-mcp     # npm 包提供；或 python -m matlab_cli.mcp_server
 
 | 现象 | 原因 | 怎么办 |
 |---|---|---|
-| 启动器报「没有找到可用的 Python」 | 本机没有 Python，或不在 PATH 上 | 按提示装 Python >= 3.9；已装的话用 `MATLAB_CLI_PYTHON` 指向它 |
-| 启动器提示「部分 Python 依赖缺失」 | 缺 `mcp` 或 `jsonschema` | 核心命令不受影响；只有 MCP 出口与契约自校验需要它们，按提示执行 pip 命令即可 |
+| 启动器报「没有找到可用的 Python」 | 本机没有 Python，或不在 PATH 上 | 按提示装 Python >= 3.10；已装的话用 `MATLAB_CLI_PYTHON` 指向它 |
+| 启动器提示「部分 Python 依赖缺失」 | 缺 `mcp` | 核心命令不受影响；只有 MCP 出口需要它，按提示执行 pip 命令即可（`jsonschema` 只在跑测试时用） |
+| 状态目录（登记表 / 锁 / 日志）在哪 | 默认按平台惯例：`%LOCALAPPDATA%\matlab-cli`（Windows）、`~/.local/state/matlab-cli`（Linux）、`~/Library/Application Support/matlab-cli`（macOS） | 想放别处就设 `MATLAB_CLI_HOME=<目录>` |
+| `run` 传了很大的入参后 stdout 特别大 | 信封会回显入参（`input` 与 `provenance.arguments` 各一份），且不计入回包上限 | 看到 `LARGE_INPUT_ECHO` 告警属正常；调用方按需只读 `output`，或让能力把大结果写文件走 artifacts |
 | `run` 报 `USAGE_UNKNOWN_CAPABILITY`（退 2） | 能力 id 不对 | 先跑 `matlab-cli list --brief` 看有哪些 id |
 | `--args` 报 `INPUT_INVALID_JSON`（退 3） | JSON 写法有问题 | 用**单引号**包住整段 JSON；Windows PowerShell 5.1 会剥掉内层双引号，改用 `--args-file <path>` |
 | 每次调用都慢十几秒 | 冷路径：每次新起 MATLAB | 先 `matlab-cli session start --detached`；或直接调（会自动拉起常驻会话） |
 | 报 `SESSION_QUEUE_TIMEOUT`（退 6） | 单用户许可同时只允许一个调用占用会话 | 错开并发，或调大 `--queue-timeout`，或换独立进程后端 |
-| 改了 `.m` 后行为没变 | 常驻会话缓存着旧的函数定义 | `matlab-cli session restart` |
+| 改了 `.m` 后行为没变 | 常驻会话缓存着旧的函数定义 | `matlab-cli session restart`（后台重起，命令立即返回） |
 | 报 `OUTPUT_TYPE_UNSUPPORTED`（退 4） | 返回值类型没法 JSON 化 | 让能力改返回可 JSON 化的类型；查 `matlab-cli schema --what type-mapping` |
 | 报 `CAPABILITY_DEPENDENCY_MISSING`（退 4） | 缺工具箱或许可不可用 | `matlab-cli doctor --surface` 看缺哪个，hint 里会点名 |
 | 装完 npm 包 `doctor` 说「无基线数据」 | npm 包不含 `tools/`（避免带本机路径） | 正常降级，不影响使用；基线数字见仓库的 `tools/perf-baseline.json` |

@@ -211,7 +211,7 @@ class TestTypeMappingContract(unittest.TestCase):
     """**R1**：契约 §4 的类型映射表必须与事实源逐行一致。
 
     （v1.4 之前：契约 §4 把 table/categorical/sparse 写成 unsupported，
-    而事实源是 partial/partial/supported —— 文档与实现矛盾。）
+    而事实源是 partial/partial/partial —— 文档与实现矛盾。）
     """
 
     @staticmethod

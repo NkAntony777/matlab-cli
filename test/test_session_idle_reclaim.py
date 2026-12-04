@@ -142,8 +142,9 @@ class _StubAttachedEngine(object):
     attached_session = "MATLAB_7777"
 
     def execute(self, kind, target, args=None, cwd=None, capture=False,
-                timeout=None):
-        return {"ok": True, "value": 42, "console": "", "diagnostics": []}
+                timeout=None, nargout=None):
+        return {"ok": True, "value": 42, "console": "", "diagnostics": [],
+                "nargout": 1 if nargout is None else nargout}
 
 
 class TestEngineAttachCallTouchesLastUsed(IdleReclaimTestBase):

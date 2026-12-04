@@ -218,6 +218,63 @@ class TestPackagingMetadata(unittest.TestCase):
             self.assertNotIn("example.invalid", url,
                              "%s 还是占位 URL" % key)
 
+    # ---- 假依赖防线（2026-12 审核）----
+    #
+    # 硬依赖是"每个安装者都要背"的：声明了却没人 import ⇒ 纯负担；
+    # 有人 import 却没声明 ⇒ 装完即坏。两头都锁。
+
+    @staticmethod
+    def _imported_top_level_modules():
+        """扫 matlab_cli/ 源码，收集所有顶层 import 的模块名。"""
+        import ast
+        import glob
+        mods = set()
+        for path in glob.glob(os.path.join(REPO_ROOT, "matlab_cli", "**",
+                                           "*.py"), recursive=True):
+            with open(path, "r", encoding="utf-8") as f:
+                tree = ast.parse(f.read(), path)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    mods.update(a.name.split(".")[0] for a in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 \
+                        and node.module:
+                    mods.add(node.module.split(".")[0])
+        return mods
+
+    @staticmethod
+    def _dep_name(spec):
+        """`"jsonschema>=4.26.0,<5"` -> `jsonschema`"""
+        for sep in ("[", "<", ">", "=", "!", "~", " "):
+            spec = spec.split(sep)[0]
+        return spec.strip()
+
+    def test_every_hard_dependency_is_imported_by_the_package(self):
+        imported = self._imported_top_level_modules()
+        for spec in self.data["project"]["dependencies"]:
+            name = self._dep_name(spec)
+            self.assertIn(name, imported,
+                          "硬依赖 %s 在 matlab_cli/ 里没有任何 import ⇒ "
+                          "不该进 [project].dependencies" % name)
+
+    def test_jsonschema_is_test_only(self):
+        """jsonschema 只在测试里用（按契约校验信封）⇒ 必须在 test extra。"""
+        imported = self._imported_top_level_modules()
+        self.assertNotIn("jsonschema", imported,
+                         "运行时一旦 import jsonschema，就得把它放回硬依赖")
+        extras = self.data["project"]["optional-dependencies"]
+        self.assertTrue(
+            any(self._dep_name(s) == "jsonschema" for s in extras["test"]),
+            "jsonschema 必须留在 test extra 里（契约级测试要用）")
+
+    def test_launcher_required_deps_match_pyproject(self):
+        """npm 启动器查的依赖必须与 pyproject 的硬依赖一致（不多不少）。"""
+        with open(os.path.join(REPO_ROOT, "bin", "matlab-cli.js"),
+                  "r", encoding="utf-8") as f:
+            js = f.read()
+        for spec in self.data["project"]["dependencies"]:
+            self.assertIn("module: '%s'" % self._dep_name(spec), js)
+        self.assertNotIn("module: 'jsonschema'", js)
+
 
 if __name__ == "__main__":
     unittest.main()

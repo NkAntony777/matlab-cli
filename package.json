@@ -1,6 +1,6 @@
 {
   "name": "matlab-cli",
-  "version": "1.6.0",
+  "version": "1.8.0",
   "description": "Call MATLAB from the command line with structured JSON output, a frozen contract, and judgeable exit codes — 让 Agent 与脚本以命令行方式可靠调用 MATLAB",
   "keywords": [
     "matlab",

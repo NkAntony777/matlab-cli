@@ -12,6 +12,7 @@
   - 非 --debug 不打印堆栈（堆栈只走 stderr）
 """
 
+import json
 import sys
 
 from . import core
@@ -24,6 +25,7 @@ BOOLEAN_OPTIONS = (
     "json", "text", "human", "debug", "strict", "brief", "detached", "hold",
     "help", "version", "auto_session", "no_auto_session", "capture_workspace",
     "surface", "exit_after_call", "keep_workspace", "stop_servicehost",
+    "artifact_allow_outside",
 )
 
 #: 取值选项（键名用下划线；命令行上写 `--cap-dir` 会被规范化成 cap_dir）
@@ -31,7 +33,8 @@ VALUE_OPTIONS = (
     "backend", "timeout", "queue_timeout", "cap_dir", "registry", "matlab",
     "session", "cwd", "artifact_dir", "max_sessions", "idle_timeout",
     "args", "args_file", "name", "alias", "calls", "repeat", "what",
-    "expr", "set", "batch", "batch_file",
+    "expr", "expr_file", "set", "batch", "batch_file",
+    "filter", "limit", "offset", "out_file", "out_format", "wait",
 )
 
 #: 可**重复**的选项（收集成列表）
@@ -185,11 +188,79 @@ def force_utf8():
             pass
 
 
+def _write(stream, text):
+    """写一行到指定流；**任何**失败都只是返回 False，绝不抛。"""
+    try:
+        stream.write(text + "\n")
+        stream.flush()
+        return True
+    except Exception:
+        return False
+
+
+def _emit(payload):
+    """信封的**唯一**出口：写不出去时逐级兜底，但绝不吞掉可判定的失败。
+
+    `canonical_json` 的 CliError（深度守卫 / 非有限值）**照旧上抛**：那是一次
+    可判定的失败（退 3），绝不能在这里被吞成"换个编码再写一遍"——信封本身
+    不合法时，写出去也是错的。
+
+    写不出去的三级兜底（每级先 stdout 再 stderr，**绝不抛**）：
+      1. canonical JSON（正常路径，字节级与 MCP 一致）；
+      2. 纯 ASCII 的等价 JSON —— 终端代码页（如 cp936）装不下中文时
+         UnicodeEncodeError 会把**真实信封**整个吞掉，换成 \\uXXXX 转义后
+         内容一字不少；
+      3. 都写不进去（管道已断）就只剩"尽力而为"，返回 False。
+    """
+    bodies = [canonical_json(payload)]
+    try:
+        bodies.append(json.dumps(payload, ensure_ascii=True,
+                                 allow_nan=False, default=str))
+    except Exception:
+        pass
+    for stream in (sys.stdout, sys.stderr):
+        for body in bodies:
+            if _write(stream, body):
+                return True
+    return False
+
+
+def _emit_fallback(payload):
+    """兜底出口：连序列化都可能再炸 ⇒ 任何异常都退到手写的最小合法信封。"""
+    try:
+        return _emit(payload)
+    except Exception:
+        pass
+    minimal = ('{"ok":false,"schema_version":"%s","type":"error",'
+               '"provider":"matlab-cli","input":{},"output":{},"warnings":[],'
+               '"error":{"code":"INTERNAL_ERROR","message":"信封序列化失败",'
+               '"path":null,"hint":"加 --debug 重跑，堆栈会写到 stderr",'
+               '"detail":null},"provenance":{}}' % core.SCHEMA_VERSION)
+    for stream in (sys.stdout, sys.stderr):
+        if _write(stream, minimal):
+            return True
+    return False
+
+
+def _emit_text(payload, text):
+    """人读渲染写不出去（终端编码装不下 / 管道已断）⇒ 退回合法的 JSON 信封。
+
+    `--text` 本来就**不是**契约的一部分；契约永远是 JSON 信封，所以人读通道
+    坏掉时回落到信封比丢掉整次调用要好。
+    """
+    if _write(sys.stdout, text):
+        return True
+    return _emit(payload)
+
+
 def main(argv=None):
     """CLI 入口。返回退出码（**唯一**的错误出口）。
 
     兜底纪律（P0-2 的落点）：**任何**异常都必须产出合法信封——
       - `CliError`（如 canonical_json 的深度守卫）⇒ 按登记码给退出码；
+      - `KeyboardInterrupt` ⇒ 中断也是一次**没跑完的调用**，结果不确定，
+        复用已登记的 `TIMEOUT`（退 6：不自动重放、先确认 MATLAB 侧状态），
+        不新立错误码（§3 的码集合是冻结的）；
       - 其它异常 ⇒ 退 5 + `INTERNAL_ERROR`（`--debug` 时堆栈写 stderr）。
     绝不允许 stdout 为空或裸 traceback：退出码 1 只属于 MATLAB 运行期错误，
     解析/序列化阶段的崩溃绝不配占用它。
@@ -200,16 +271,24 @@ def main(argv=None):
     try:
         return _main(argv)
     except CliError as e:
-        payload = core.err_envelope(e)
-        print(canonical_json(payload))
+        _emit_fallback(core.err_envelope(e))
         return e.exit_code
+    except KeyboardInterrupt:
+        if "--debug" in argv:
+            import traceback
+            traceback.print_exc(file=sys.stderr)
+        _emit_fallback(core.err_envelope(CliError(
+            "TIMEOUT",
+            "调用被中断（SIGINT / Ctrl+C）",
+            detail={"interrupted": True, "signal": "SIGINT"},
+            hint="MATLAB 侧可能仍在执行，结果不确定——确认状态后再决定是否重试")))
+        return EXIT["TIMEOUT"]
     except Exception as e:  # 兜底：绝不裸 traceback、绝不出空 stdout
         if "--debug" in argv:
             import traceback
             traceback.print_exc(file=sys.stderr)
-        payload = core.err_envelope(
-            CliError("INTERNAL_ERROR", "内部错误：%s" % e))
-        print(canonical_json(payload))
+        _emit_fallback(core.err_envelope(
+            CliError("INTERNAL_ERROR", "内部错误：%s" % e)))
         return EXIT["INTERNAL"]
 
 
@@ -219,16 +298,19 @@ def _main(argv):
 
     if opts.get("version"):
         from . import __version__
-        print(canonical_json(ok_envelope(
+        _emit(ok_envelope(
             type_="version", provider="matlab-cli", input_={},
             output={"version": __version__},
             provenance={"kind": "help", "provider": "matlab-cli", "evidence": [],
-                        "residual": None})))
+                        "residual": None}))
         return EXIT["OK"]
 
     if opts.get("help"):
         payload = _help_payload()
-        print(render_text(payload) if _wants_text(opts) else canonical_json(payload))
+        if _wants_text(opts):
+            _emit_text(payload, render_text(payload))
+        else:
+            _emit(payload)
         return EXIT["OK"]
 
     if not positionals:
@@ -242,7 +324,10 @@ def _main(argv):
 
     command = positionals[0]
     payload, code = core.dispatch(command, positionals[1:], opts)
-    print(render_text(payload) if _wants_text(opts) else canonical_json(payload))
+    if _wants_text(opts):
+        _emit_text(payload, render_text(payload))
+    else:
+        _emit(payload)
     return code
 
 

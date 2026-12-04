@@ -70,12 +70,19 @@
 
 | `type` | `output` 的键 |
 |---|---|
-| `capability-list` | `capabilities[]`、`count`、`cap_dir`、`cap_dirs`、`registry`、`signature_unparsable[]` |
-| `<能力 id>`（run） | `value`、`console`、`artifacts[]`、`workspace`、`workspace_cleared` |
+| `capability-list` | `capabilities[]`、`count`、`total`（过滤后、分页前）、`cap_dir`、`cap_dirs`、`registry`、`signature_unparsable[]` |
+| `capability-describe` | `id`、`capability`、`paths[]`、`call`（`cli` / `mcp` / `note`）；签名解析不出时**不返回**本信封，直接 `CAPABILITY_SIGNATURE_UNPARSABLE`（与 `run` 逐字一致） |
+| `<能力 id>`（run） | `value`、`console`、`artifacts[]`、`workspace`、`workspace_cleared`、`nargout`；多返回值时另带 values 数组（见 §1.5） |
+| `exec` | 同 run（`value`、`console`、`artifacts[]`、`workspace`、`workspace_cleared`） |
 | `batch` | `results[]`、`summary`（`total` / `succeeded` / `failed`）；每项复用完整信封字段并加 `index` / `code` / `exit_code` |
 | `script` | `value`、`console`、`artifacts[]`、`workspace`、`workspace_cleared` |
-| `doctor` | `checks[]`、`matlab`、`mode`、`sessions[]`、`attach_sec`、`cold_samples[]`、`resources`、`performance`、`surface`（`--surface` 时才有内容）、`backend_resolved` |
-| `session-list` / `session` / `session-status` / `session-gc` | 见 `5 各命令说明 |
+| `doctor` | `checks[]`、`matlab`、`mode`、`sessions[]`、`attach_sec`、`cold_samples[]`、`healthy`、`failed_checks[]`、`resources`、`performance`、`surface`（`--surface` 时才有内容）、`backend_resolved` |
+| `session-list` / `session` / `session-status` / `session-gc` | 见 `5 各命令说明；`session`（stop）另带 `killed_pids[]` / `surviving_pids[]`（杀不掉的进程如实列出，登记项保留） |
+| `job-submit` | `job_id`、`state`、`pid`、`submitted_at`、`max_active_jobs`、`next` |
+| `job-status` | 作业状态机字段（`job_id` / `state` / `pid` / 时间戳 / `exit_code` / `error_code`）；终态失败时另带 `log_tail` |
+| `job-cancel` | `job_id`、`state`、`pid`、`finished_at`、`exit_code`、`error_code`、`worker_killed` |
+| `job-list` | `jobs[]`、`count`、`active`、`max_active_jobs`、`jobs_dir` |
+| `job-purge` | `removed[]`、`removed_count`、`kept[]`、`kept_count`（删不掉的作业如实进 `kept`） |
 | `bench` | 冷启动/热调用样本与中位数 |
 | `schema` | `envelope`、`errors`、`type_mapping`（按 `--what` 选） |
 
@@ -91,6 +98,9 @@
     }
 
 - 声明了但文件不存在 → `ARTIFACT_MISSING`（退出码 1），**不静默**。
+- **多返回值**（§1.5）：**每个**返回值的 `artifacts` 都会被收集（不只第 1 个）；
+  同 `(role, path)` 只留一份，合并后按 `(role, path)` 排序。
+- **路径边界**：解析后的路径必须落在 `--artifact-dir` / 本次工作目录 / 能力目录 / 系统临时目录之内（按 realpath 比对，符号链接指向根外同样算越界）。越界 → `ARTIFACT_OUTSIDE_ROOT`（退出码 1），**不静默跳过、不哈希**；确实要读根外文件时显式加 `--artifact-allow-outside`。
 - role 不在规范集合 → `warnings[]` 里给 `ARTIFACT_ROLE_UNKNOWN`，role 原样保留。
 - 判定时只取 `(role, sha256)` 构成"role+sha256 集"（见 `6）。
 
@@ -109,14 +119,40 @@
 `doctor.output.mode` 与 `provenance.mode` 都如实标注；**降级时同时给
 warning `SESSION_DEGRADED_TO_BATCH`**——绝不假装自己附着在会话上。
 
-### 1.5 输出编码
+### 1.5 多返回值（`output.nargout` / `output.values`）
+
+run 按**能力声明的返回值个数**（discovery 的 `outputs`）驱动 MATLAB 的 `nargout`：
+
+| 声明的 `outputs` | `output.nargout` | `output.value` | `output.values` |
+|---|---|---|---|
+| 0 个（`function f(a)`） | `0` | `null` | `[]` |
+| 1 个 | `1` | 第 1 个返回值 | **不带**（与 `value` 重复，带上只会把大回包体积翻倍） |
+| N 个（N>1） | `N` | 第 1 个返回值 | 长度 N 的数组，**逐个**按 §4 编码 |
+| 含 `varargout` | `1` | 第 1 个返回值 | 不带；同时给 warning `VARARGOUT_NARGOUT_ASSUMED`（个数无法静态确定，**绝不假装拿全了**） |
+
+纪律：
+
+- **绝不静默丢返回值**：任一返回值无法编码 → 整体失败，`OUTPUT_TYPE_UNSUPPORTED`
+  （退出码 4），`error.detail.output_index` **点名是第几个**。
+- 驱动会把实际取的个数回显进 `output.nargout`；请求 ≠ 1 而回显对不上
+  （常驻会话里的驱动还是旧版，只会返回第 1 个）⇒ 显式 `BACKEND_UNAVAILABLE`，
+  **不把"只拿到一部分"当成成功交出去**。
+- 修复前驱动写死 `out = feval(...)`（永远 `nargout=1`）：零输出函数**必然**报
+  `MATLAB:TooManyOutputs`，多输出函数的第 2..N 个返回值**静默消失**且 `ok=true`。
+
+### 1.6 输出编码
 
 - **机器通道**（管道 / 文件重定向 / MCP stdio）：恒为 **UTF-8**，行尾 **LF**。
 - **交互式终端**：沿用系统代码页（中文 Windows 上人读得舒服）。
 - MATLAB ↔ Python 的**数据通道恒为 UTF-8 文件**（`mc_read_utf8` / `mc_write_utf8`），
   **不经控制台**（中文 Windows 的 ACP=936，控制台会毁掉非 ASCII）。
+- **缩进与大信封**：信封默认按 2 空格缩进打印；紧凑形态超过 **256 KB**
+  （`envelope.PRETTY_LIMIT_CHARS`）的信封改为**单行紧凑 JSON**（2026-12 审核：
+  缩进走纯 Python 编码器，1e6 个数值 450 ms vs 紧凑 176 ms，体积还大 1.4 倍，
+  而 1e6 行缩进没有人读）。两种形态都是同一份合法 JSON、同一个 schema；
+  CLI stdout 与 MCP `content[0].text` 仍逐字相同。
 
-### 1.6 信封合法性与顶层兜底
+### 1.7 信封合法性与顶层兜底
 
 - **信封恒为严格合法 JSON**：唯一序列化口径是 `envelope.canonical_json`
   （`json.dumps(..., allow_nan=False)`）⇒ 信封的**任何位置**（含 `error.detail`）
@@ -128,6 +164,32 @@ warning `SESSION_DEGRADED_TO_BATCH`**——绝不假装自己附着在会话上�
   绝不出现 **stdout 为空**或**裸 traceback**；退出码 1 只属于 MATLAB
   运行期错误，解析/序列化阶段的崩溃**绝不配**占用它。
 - MCP 出口同口径：`content[0].text` 与 CLI stdout 逐字相同（§5）。
+
+### 1.8 重放安全（`error.detail.outcome` / `replayed`）
+
+自动降级与自愈重试**只在请求确定尚未送达能力时**允许。唯一事实源是
+`CliError.retry_safe`（默认 `false`）：
+
+| 失败点 | `retry_safe` | 说明 |
+|---|---|---|
+| 端点缺失、连接被拒（daemon 客户端连接阶段） | `true` | 请求一个字节都没发出去 |
+| `matlab.engine` 不可导入、引擎握手失败 | `true` | 能力函数一次都没跑过 |
+| 找不到 `matlab.exe` / `runmat.exe` | `true` | 连进程都没起 |
+| 调用前的**工作区预清**失败 | `true` | 预清只 `clear` 变量，无副作用；能力尚未执行 |
+| **发送后**的断连 / 超时 / 响应读不出 | `false` | MATLAB 可能已跑完 ⇒ 结果不确定 |
+| MATLAB 调用中途报错（含 `Unknown exception`） | `false` | 同上 |
+| 常驻会话服务端回报的错误 | 透传服务端标注 | 服务端知道请求有没有进 MATLAB |
+
+`retry_safe=false` 时**绝不换后端再跑一遍**（否则文件写入等副作用翻倍，且第一次
+那个不确定的结果被掩盖），直接失败并显式标注：
+
+- `error.hint` 追加「结果不确定：请求可能已送达 MATLAB，未自动重放；确认副作用
+  状态后再由调用方显式重试」；
+- `error.detail.outcome = "uncertain"`、`error.detail.replayed = false`
+  （`error.detail` 是自由对象，加键属 MINOR）。
+
+修复前降级链只看错误码：daemon 发送后断连会被当成「后端不可用」换 engine 再跑一遍。
+批量路径的同款纪律见 §8.2。
 
 ---
 
@@ -199,6 +261,7 @@ warning `SESSION_DEGRADED_TO_BATCH`**——绝不假装自己附着在会话上�
 | `INPUT_EMPTY` | 输入为空 | 确认输入源里有内容 | ✅（骨架层扩展码） |
 | `INPUT_TYPE_UNSUPPORTED` | 输入类型不在映射表支持范围内 | 查 `matlab-cli schema --what type-mapping` | 本 CLI 专有 |
 | `INPUT_TOO_LARGE` | 入参超过大小上限（默认 64 MB） | 分块传，或调大配置里的 `max_arg_bytes` | 本 CLI 专有 |
+| `JOB_NOT_FOUND` | 没有这个作业 | 作业 id 由 `matlab-cli job submit` 返回；跑 `matlab-cli job list` 看已提交的作业 | 本 CLI 专有 |
 
 > **语义注记（v1.5/v1.6，P0-2/P0-5 修复，不新立错误码）**：
 > `INPUT_INVALID_VALUE` 与 `INPUT_INVALID_JSON` 同时覆盖三类输入病态，
@@ -230,10 +293,14 @@ warning `SESSION_DEGRADED_TO_BATCH`**——绝不假装自己附着在会话上�
 | `CAPABILITY_DEPENDENCY_MISSING` | 能力依赖缺失 | 安装缺失的工具箱或依赖后重试 | ✅ |
 | `CAPABILITY_SIGNATURE_UNPARSABLE` | 无法解析 .m 函数签名 | 改成一行式函数头，或用注册表声明签名 | 本 CLI 专有 |
 | `OUTPUT_TYPE_UNSUPPORTED` | 输出类型不在映射表支持范围内 | 查类型映射表 | 本 CLI 专有 |
-| `OUTPUT_TOO_LARGE` | 回包超过大小上限（默认 16 MB，P1-8） | 分块取回，或让能力写文件走 artifacts 契约；或调大配置里的 `max_response_bytes`（见 `9.8） | 本 CLI 专有 |
+| `OUTPUT_WRITE_FAILED` | `--out-file` 结果落盘失败 | 确认目标目录存在且可写、磁盘没满；信封 `output` 仍是完整结果 | 本 CLI 专有 |
+| `OUTPUT_TOO_LARGE` | 回包超过大小上限（默认 16 MB，P1-8） | 让能力写文件走 artifacts 契约，或在能力里自己把结果分块、只回传子集（本 CLI 没有回包分页原语）；或调大配置里的 `max_response_bytes`（见 `9.8） | 本 CLI 专有 |
 | `BACKEND_UNAVAILABLE` | 执行后端不可用 | 跑 `doctor`；可 `--backend batch` | 本 CLI 专有 |
 | `SESSION_UNAVAILABLE` | 共享会话不可用 | `session list` / `session start --detached` | 本 CLI 专有 |
 | `SESSION_LIMIT_EXCEEDED` | 会话数超过上限 | 先 `session stop` 掉闲置会话 | 本 CLI 专有 |
+| `JOB_LIMIT_EXCEEDED` | 在跑的作业数超过上限 | 先 `job cancel <id>` 或等它们跑完；上限见 `<状态目录>/config.json` 的 `max_active_jobs`（默认 8） | 本 CLI 专有 |
+| `JOB_RESULT_UNAVAILABLE` | 作业结果还拿不到 | 还在跑就 `job status <id>` 或 `--wait <秒>`；`lost`/`cancelled` 说明结果根本不存在，看 `worker.log` 后重新提交 | 本 CLI 专有 |
+| `JOB_CANCEL_FAILED` | 作业没能取消 | worker 杀不掉（镜像名核对不上/权限不足）；确认 `output.pid` 后手动结束它 | 本 CLI 专有 |
 
 ### 3.4 退出码 1 / 5 / 6
 
@@ -241,6 +308,7 @@ warning `SESSION_DEGRADED_TO_BATCH`**——绝不假装自己附着在会话上�
 |---|---|---|---|
 | `RUNTIME_ERROR` | 1 | MATLAB 运行期错误 | 本 CLI 专有 |
 | `ARTIFACT_MISSING` | 1 | 能力声明的 artifact 文件不存在 | 本 CLI 专有 |
+| `ARTIFACT_OUTSIDE_ROOT` | 1 | artifact 路径越出允许的根目录 | 本 CLI 专有 |
 | `INTERNAL_ERROR` | 5 | 内部错误 | ✅ |
 | `TIMEOUT` | 6 | 执行超时 | 本 CLI 专有 |
 | `SESSION_QUEUE_TIMEOUT` | 6 | 等待共享会话的许可排队超时 | 本 CLI 专有 |
@@ -293,7 +361,7 @@ warning `SESSION_DEGRADED_TO_BATCH`**——绝不假装自己附着在会话上�
 | `categorical` | 任意(any) | `object{values, categories}` | out | **partial** | — |
 | `datetime` | 任意(any) | `string(ISO8601)` | out | **partial** | — |
 | `duration` | 任意(any) | `string` | out | **partial** | — |
-| `sparse` | 任意(any) | `object{format, rows, cols, nnz, i, j, v}` | out | supported | — |
+| `sparse` | 任意(any) | `object{format, rows, cols, nnz, i, j, v}` | out | **partial** | — |
 | `complex` | 任意(any) | `object{real, imag}` | out | **partial** | — |
 | `function_handle` | 任意(any) | — | out | **unsupported** | `OUTPUT_TYPE_UNSUPPORTED` |
 | `classdef` | 任意(any) | — | out | **unsupported** | `OUTPUT_TYPE_UNSUPPORTED` |
@@ -313,6 +381,23 @@ warning `SESSION_DEGRADED_TO_BATCH`**——绝不假装自己附着在会话上�
   各整型声明接受标量/向量/矩阵/nd，与上表 `double` 四行
   （scalar/vector/matrix/nd 均 supported）逐字对齐；
   `--args` 与 `--args-file` 两条通道同口径。
+- **`logical` / `char` / `string` 声明同样接受规整数组**（2026-12 审核）：
+  `logical` 接受布尔标量与 `array<boolean>`（映射表 `logical/array` 行
+  in+out supported）；`char`/`string` 类声明接受字符串标量与 `array<string>`
+  （`string/array` 行 in+out partial）。改前这两类只认标量、数组一律退 3
+  `INPUT_SCHEMA_VIOLATION`，与映射表矛盾。混合类型（如 `[true, 1]`）、
+  不规整嵌套、空数组仍拒，hint 点名原因。
+- **只能作为出参的类型不能声明为入参**（2026-12 审核）：映射表里只有
+  `out` 行的类型（`table` / `timetable` / `categorical` / `datetime` /
+  `duration` / `sparse` / `complex`）声明成参数类型时，Python 侧直接退 3
+  `INPUT_TYPE_UNSUPPORTED`（detail 带 `direction: "out"`）——JSON 入参变不成
+  这些对象，进了 MATLAB 也只会被参数校验打回，在调用 MATLAB 之前判死
+  省掉一次冷启动（§5"不起 MATLAB 就能判死"）。
+- **同构对象数组是合法入参**（2026-12 审核）：`[{"x":1},{"x":2}]` 这种
+  "记录列表"经 `jsondecode` 成为 1×N struct 数组，与映射表 `struct/array`
+  行（in+out supported）一致，原样交付给能力函数。改前 MATLAB 侧解码器
+  对字段值也要求"结构体必须是标量"，把它当运行期错误拒掉（退 1）。
+  顶层 `--args` 仍必须是标量对象（每个字段一个形参）。
 - **空数组与不规整数组显式拒绝**（`INPUT_SCHEMA_VIOLATION`，退 3，
   带具体 hint）：空 `[]` 的语义在"空 double"与"空 cell"之间**不唯一**，
   JSON 形态断不出 MATLAB 该建哪个 ⇒ **宁缺勿滥**，显式拒绝
@@ -376,26 +461,75 @@ warning `SESSION_DEGRADED_TO_BATCH`**——绝不假装自己附着在会话上�
 
 | CLI 命令 | MCP 工具（stdio） | 位置参数 | 选项参数 |
 |---|---|---|---|
-| `matlab-cli doctor` | `matlab_doctor` | — | `repeat`、`backend`、`cap_dir`、`registry`、`matlab`、`session`、`timeout`、`queue_timeout`、`surface` |
-| `matlab-cli list` | `matlab_list` | — | `cap_dir`、`registry`、`brief`、`strict` |
-| `matlab-cli run` | `matlab_run` | `fn` | `args`、`expr`、`set`、`capture_workspace`、`keep_workspace`、`batch`、`batch_file`、`backend`、`cap_dir`、`registry`、`matlab`、`session`、`timeout`、`queue_timeout`、`cwd`、`artifact_dir` |
-| `matlab-cli script` | `matlab_script` | `path` | `capture_workspace`、`keep_workspace`、`backend`、`cap_dir`、`registry`、`matlab`、`session`、`timeout`、`queue_timeout`、`cwd` |
-| `matlab-cli session` | `matlab_session` | `action` | `name`、`alias`、`detached`、`hold`、`max_sessions`、`idle_timeout`、`backend`、`matlab` |
-| `matlab-cli bench` | `matlab_bench` | — | `calls`、`repeat`、`backend`、`cap_dir`、`matlab`、`timeout` |
-| `matlab-cli schema` | `matlab_schema` | — | `what`（envelope｜errors｜type-mapping｜all） |
+| `matlab-cli doctor` | `matlab_doctor` | — | `repeat`、`backend`、`cap_dir`、`registry`、`matlab`、`session`、`timeout`、`queue_timeout`、`surface`、`strict`、`out_file`、`out_format` |
+| `matlab-cli list` | `matlab_list` | — | `cap_dir`、`registry`、`brief`、`strict`、`filter`、`limit`、`offset`、`out_file`、`out_format` |
+| `matlab-cli describe` | `matlab_describe` | `id` | `cap_dir`、`registry`、`out_file`、`out_format` |
+| `matlab-cli run` | `matlab_run` | `fn` | `args`、`expr`、`expr_file`、`set`、`capture_workspace`、`keep_workspace`、`artifact_allow_outside`、`batch`、`batch_file`、`backend`、`cap_dir`、`registry`、`matlab`、`session`、`timeout`、`queue_timeout`、`cwd`、`artifact_dir`、`out_file`、`out_format` |
+| `matlab-cli script` | `matlab_script` | `path` | `capture_workspace`、`keep_workspace`、`artifact_allow_outside`、`backend`、`cap_dir`、`registry`、`matlab`、`session`、`timeout`、`queue_timeout`、`cwd`、`out_file`、`out_format` |
+| `matlab-cli session` | `matlab_session` | `action` | `name`、`alias`、`detached`、`hold`、`max_sessions`、`idle_timeout`、`backend`、`matlab`、`out_file`、`out_format` |
+| `matlab-cli bench` | `matlab_bench` | — | `calls`、`repeat`、`backend`、`cap_dir`、`matlab`、`timeout`、`out_file`、`out_format` |
+| `matlab-cli job` | `matlab_job` | `action`、`fn`（submit 用）、`id`（status/result/cancel 用） | `args`、`expr`、`expr_file`、`set`、`capture_workspace`、`keep_workspace`、`artifact_allow_outside`、`batch`、`batch_file`、`backend`、`cap_dir`、`registry`、`matlab`、`session`、`timeout`、`queue_timeout`、`cwd`、`artifact_dir`、`wait`、`out_file`、`out_format` |
+| `matlab-cli schema` | `matlab_schema` | — | `what`（envelope｜errors｜type-mapping｜all）、`out_file`、`out_format` |
 
 > `set` 是**可重复**选项（`--set a=1 --set b=2`），MCP 侧对应数组参数。
 >
 > `run <fn>` 的 `--args` 可省略，等价于显式 `--args '{}'`；需要参数的
 > 函数缺参仍按签名报 `INPUT_MISSING_FIELD`（退 3，带 path 与 hint）。
 > `--expr` 与显式 `--args` / `--args-file` 的互斥判定不变。
-> `--batch` / `--batch-file` 与 `--expr` / `--args` / `--args-file` 任一项同时出现
-> 均为 `USAGE_CONFLICTING_ARGUMENTS`（退 2，带 hint）；MCP 的 `batch` / `batch_file` 同口径。
+> `--expr-file`（长代码走文件；Windows 命令行只有 32K）与 `--expr` 互斥，
+> 同时给即 `USAGE_CONFLICTING_ARGUMENTS`（退 2）；它同样进下面的批量互斥集。
+> `--batch` / `--batch-file` 与 `--expr` / `--expr-file` / `--args` / `--args-file`
+> 任一项同时出现均为 `USAGE_CONFLICTING_ARGUMENTS`（退 2，带 hint）；
+> MCP 的 `batch` / `batch_file` 同口径。
+>
+> `list` 的 `--filter` 按 id/relpath 子串过滤（大小写不敏感），`--limit` / `--offset`
+> 分页：`output.total` 是**过滤后、分页前**的条数，`output.count` 只是这一页的条数
+> （调用方据此判断还有没有下一页）；负数或非整数一律 `USAGE_BAD_ARGUMENT`（退 2）。
+>
+> `describe <id>` 给出单个能力的完整条目（与 `list` 条目同形）+ 可直接照抄的调用
+> 模板 `output.call`；id 不存在时 `USAGE_UNKNOWN_CAPABILITY`（退 2），
+> `error.detail.candidates` 给出相近 id。
+>
+> **结果落盘出口**（`--out-file` / `--out-format`，**所有命令**通用）：
+> `--out-file <path>` 把本次结果**原子**写进文件（临时文件 + `os.replace`，
+> 绝不会在目标路径留下写了一半的文件），stdout 照常输出；
+> `--out-format` 取 `envelope`（默认，整封信封）｜`output`｜`value`。
+> 落盘失败**绝不静默**：本次调用成功时转成失败信封
+> （`OUTPUT_WRITE_FAILED`，退 4）但 `output` **原样保留**（结果不丢，
+> 调用方仍可从 stdout 取全量结果）；本次本来就失败时保留原错误，
+> 只把落盘失败记进 `warnings`（码同为 `OUTPUT_WRITE_FAILED`；主失败不能被
+> 落盘问题盖掉）。
+> `--out-format` 不带 `--out-file` 是 `USAGE_BAD_ARGUMENT`（退 2），
+> 取值非法同理——两者都在**执行之前**判定。
+>
+> **异步长作业**（`job`）：`job submit <fn> --args '<json>'`（参数面与 `run` 相同）
+> 立刻返回 `output.job_id`，真正的执行在脱离终端的 worker 进程里跑
+> `core.dispatch("run", …)`——**与同步调用同一条实现**，所以
+> `job result <id>` 回放的是那次调用的**原信封**（`ok` / `error` / 退出码与同步
+> 调用一致；作业信息只进 `input.job_id` 与 `provenance`，顶层键冻结不变）。
+> 状态机：`starting` → `running` → `succeeded`｜`failed`｜`cancelled`｜`lost`；
+> 读路径按 pid 存活**对账**，worker 没了却没留结果 ⇒ `lost`（绝不永远 `running`）。
+> 还在跑时 `job result` 是 `JOB_RESULT_UNAVAILABLE`（退 4），`--wait <秒>` 可等它结束。
+> `job cancel` 先核对进程镜像再杀（pid 复用时宁可漏杀也不误杀），杀不掉是
+> `JOB_CANCEL_FAILED`（退 4）；已经结束则给 `JOB_ALREADY_FINISHED` 警告。
+> 在跑作业数有上限（`<状态目录>/config.json` 的 `max_active_jobs`，默认 8），
+> 超限即 `JOB_LIMIT_EXCEEDED`（退 4）；存储超过 200 个时提交会清掉最老的
+> **已结束**作业并给 `JOB_STORE_PRUNED` 警告。`job purge` 只清已结束的作业。
+> 提交前就把通道互斥（`--expr` 与 `--args`/`--batch` 等）、`--expr-file` 与
+> 入参体检（`--args`/`--args-file`/`--batch`/`--batch-file` 走与 `run` 同一个
+> 解析器，错误逐字一致）判掉——不留下"提交了却注定失败"的作业；
+> 且 `--expr-file` 的代码在**提交那一刻**读入——之后文件被改也不影响已提交的作业
+> （`--args-file`/`--batch-file` 由 worker 在**执行时**读取，提交后别就地改它）。
 >
 > ⚠️ 本表的**参数面**（不只是工具名）由 `test/test_mcp_params.py` **逐项强制**：
 > ① CONTRACT 本表 ＝ ② MCP 工具的 `input_schema` 属性集 ＝ ③ CLI 认识的选项，
 > 三者必须**逐字一致**（多一个少一个都失败）；另有测试锁住"参数真的透传到 dispatch"。
 > （v1.2 之前只锁了工具名，参数面漏了三组——这正是独立复核揪出来的问题。）
+>
+> `doctor` 的 `ok` **恒为 true**：有 FAIL 项时体检报告照常给全（诊断信息不能因为
+> 有病灶就不给），总结论看机器可读的 `output.healthy` 与 `output.failed_checks[]`。
+> `--strict`（MCP：`strict=true`）才把 FAIL 升级成可判定的失败：
+> `BACKEND_UNAVAILABLE`（退 4），`error.detail.failed_checks` 列出失败项。
 
 MCP 返回值是**两段文本**：
 
@@ -441,7 +575,8 @@ MCP 返回值是**两段文本**：
 ## 8. 已知差异（与既有项目的逐条对照）
 
 > **本项目不依赖任何其它项目**（无共享库、无跨项目 import；
-> `pyproject.toml` 的依赖只有 `mcp` 与 `jsonschema`）。
+> `pyproject.toml` 的运行时依赖只有 `mcp`；`jsonschema` 仅测试用，落在
+> `test` extra 里）。
 > 一致性靠**对齐**实现，不靠共享代码。
 > 下列差异**如实记录**；是否要动既有项目由用户决定（本项目**不**去改别人的仓）。
 
@@ -450,7 +585,7 @@ MCP 返回值是**两段文本**：
 | 类别 | 数量 | 码 |
 |---|---|---|
 | **沿用既有约定**（逐字同名同义） | **16** | `USAGE_NO_COMMAND`、`USAGE_UNKNOWN_COMMAND`、`USAGE_UNKNOWN_CAPABILITY`、`USAGE_UNKNOWN_OPTION`、`USAGE_MISSING_ARGUMENT`、`USAGE_CONFLICTING_ARGUMENTS`、`USAGE_BAD_ARGUMENT`、`USAGE_UNEXPECTED_ARGUMENT`、`INPUT_INVALID_JSON`、`INPUT_SCHEMA_VIOLATION`、`INPUT_MISSING_FIELD`、`INPUT_INVALID_VALUE`、`INPUT_EMPTY`、`CAPABILITY_UNAVAILABLE`、`CAPABILITY_DEPENDENCY_MISSING`、`INTERNAL_ERROR` |
-| **本项目专有**（MATLAB/会话/类型域） | **13** | `INPUT_NOT_OBJECT`、`INPUT_TYPE_UNSUPPORTED`、`INPUT_TOO_LARGE`、`OUTPUT_TOO_LARGE`、`OUTPUT_TYPE_UNSUPPORTED`、`CAPABILITY_SIGNATURE_UNPARSABLE`、`BACKEND_UNAVAILABLE`、`SESSION_UNAVAILABLE`、`SESSION_LIMIT_EXCEEDED`、`SESSION_QUEUE_TIMEOUT`、`RUNTIME_ERROR`、`ARTIFACT_MISSING`、`TIMEOUT` |
+| **本项目专有**（MATLAB/会话/类型域） | **19** | `INPUT_NOT_OBJECT`、`INPUT_TYPE_UNSUPPORTED`、`INPUT_TOO_LARGE`、`JOB_NOT_FOUND`、`OUTPUT_TOO_LARGE`、`OUTPUT_TYPE_UNSUPPORTED`、`OUTPUT_WRITE_FAILED`、`CAPABILITY_SIGNATURE_UNPARSABLE`、`BACKEND_UNAVAILABLE`、`SESSION_UNAVAILABLE`、`SESSION_LIMIT_EXCEEDED`、`SESSION_QUEUE_TIMEOUT`、`JOB_LIMIT_EXCEEDED`、`JOB_RESULT_UNAVAILABLE`、`JOB_CANCEL_FAILED`、`RUNTIME_ERROR`、`ARTIFACT_MISSING`、`ARTIFACT_OUTSIDE_ROOT`、`TIMEOUT` |
 
 机器可读：`schemas/error-codes.json` 的 `inherited_from_reference` 字段逐条标注。
 
@@ -468,7 +603,7 @@ MCP 返回值是**两段文本**：
 | D8 | 能力自省字段 | `id/title/group/provider/available` 等 | `id/kind/file/relpath/signature/signature_error/docstring/sha256/bytes/toolboxes/params/params_declared/outputs`（**不含** `constructor`/`package`/`class` 标记——构造器的 id 就是类名；完整规则见 COVERAGE.md §1.1） | **领域不同**（MATLAB 的 .m 签名与源码指纹 vs 同期 CLI 项目的盘式能力），不构成冲突 |
 | D9 | 能力清单的生成方式 | 注册表（`capabilities/*.json`） | **扫 .m 目录** ＋ 可选注册表补充 | 领域差异 |
 | D10 | 类型映射 | 无此概念 | 冻结的 JSON↔MATLAB 映射表（三档支持级别） | 本项目专有 |
-| D11 | MCP 出口 | 无 | 7 个工具与 CLI 一一对应（**参数面也逐项对应**，由 `test/test_mcp_params.py` 强制） | 本项目专有 |
+| D11 | MCP 出口 | 无 | 9 个工具与 CLI 一一对应（**参数面也逐项对应**，由 `test/test_mcp_params.py` 强制） | 本项目专有 |
 
 ## 9. 通用机制（覆盖 MATLAB 全部能力的落点）
 
@@ -477,7 +612,7 @@ MCP 返回值是**两段文本**：
 | 机制 | CLI | MCP | 覆盖了什么 |
 |---|---|---|---|
 | **通用执行入口** | `run --expr '<code>'` | `matlab_run(expr=...)` | 任意代码 / 任意函数 / 任意脚本 |
-| **工作区读写** | `--set name=<json>`（写）、`--capture-workspace`（读） | 同名参数 | 脚本变量、eval 变量、多返回值、变量类型（**默认每次调用开始清空基础工作区**，`--keep-workspace` 可保留，见 §9.7） |
+| **工作区读写** | `--set name=<json>`（写）、`--capture-workspace`（读） | 同名参数 | 脚本变量、eval 变量、变量类型（**默认每次调用开始清空基础工作区**，`--keep-workspace` 可保留，见 §9.7）。**函数的多返回值不走这里**——由 `output.values` 直接给出，见 §1.5 |
 | **能力面** | `doctor --surface` | `matlab_doctor(surface=true)` | 按能力域报告支持状态 + 工具箱/许可探测 |
 
 ### 9.1 `exec` 类型的信封
@@ -509,6 +644,23 @@ MCP 返回值是**两段文本**：
   并降级到自起引擎（`mode=engine-self-started`）。
 - **可关闭**：`--no-auto-session`。
 - **并发安全**：启动用文件锁串行化，多个进程同时来只有一个真的起。
+- **状态目录**（登记表 `sessions.json` / 锁文件 / `config.json` / `holder.log`）：
+  `MATLAB_CLI_HOME` 显式指定优先；否则按平台惯例落
+  `%LOCALAPPDATA%\matlab-cli`（Windows）、`$XDG_STATE_HOME/matlab-cli` 或
+  `~/.local/state/matlab-cli`（Linux）、`~/Library/Application Support/matlab-cli`
+  （macOS）。目录按需创建，只有真正写它的入口才建；不再写探针文件
+  （2026-12 审核：旧实现把状态目录写死在 D 盘上的一个固定位置——那是作者本机
+  的个人约定，却会在每个有 D 盘的用户机器上凭空创建它；且并发时探针互相删除
+  会让两个进程用不同的登记表）。
+- **`session stop` 只停本 HOME 登记表里的会话**（2026-12 审核）：不带 `--name`
+  时取登记表里**最近使用**的那一个；登记表为空就退 4 `SESSION_UNAVAILABLE`，
+  哪怕机器上有别的共享 MATLAB（用户自己 `shareEngine` 过的 Desktop 不是本 CLI
+  起的，**绝不碰**；detail 的 `shared_not_ours` 列出它们）。改前取
+  `find_matlab()` 的最后一个 ⇒ 可能正好是用户开着的那一个。
+- **`session restart` 一律后台起**（除非显式 `--hold`）：restart 是一次性命令，
+  必须返回；以前它原样透传选项，不带 `--detached` 时会落进前台持有循环永久阻塞。
+  整体 `ok=false` 时 `error` 取失败的那一半、退出码由它推导（以前 stop 成功而
+  start 失败会 `ok=false` 却 `error=null` 且退 0）。
 - **登记表并发读写（2026-11-30 Windows 修复）**：外部文件仍为
   `<MATLAB_CLI_HOME>/sessions.json`，`session list/status/gc/stop` 行为不变；
   不改成每会话一文件，避免扩大迁移与兼容面。CLI 的每次登记表**读取也进入**
@@ -568,7 +720,11 @@ MCP 返回值是**两段文本**：
 
 ### 9.4 入参规模上限
 
-- 默认上限 **64 MB**（`max_arg_bytes`，可在 `<状态目录>/config.json` 调）。
+- 默认上限 **64 MB**（`max_arg_bytes`，可在 `<状态目录>/config.json` 调；
+  合法写法＝正整数（字节）或 `<数><b|k|kb|m|mb|g|gb>`（如 `67108864` / `"64mb"`）。
+  **非法值显式报错**（`USAGE_BAD_ARGUMENT`，退 2）而不是静默回退/截断：
+  负数会让**每一次**调用都被判成 `INPUT_TOO_LARGE`，`1.5`/`true` 会被 `int()`
+  悄悄截成 1 字节，认不出的字符串则让人以为配置生效了）。
 - **计量基准 ＝ "解析后重新序列化的 JSON 字节数"**：
   即 Python `json.dumps(args, ensure_ascii=False)` 的 UTF-8 字节长度
   （默认分隔符 `", "` / `": "`），
@@ -594,7 +750,7 @@ MCP 返回值是**两段文本**：
   （`INPUT_INVALID_JSON`，退 3）；`1e999` 这类**溢出型**字面量
   （解析成 inf，`parse_constant` 不拦数值溢出）由迭代式体检拦下
   （`INPUT_INVALID_VALUE`，退 3，带 path）。三条入参通道同一口径。
-- **信封恒为严格合法 JSON**（§1.6）：序列化 `allow_nan=False`，
+- **信封恒为严格合法 JSON**（§1.7）：序列化 `allow_nan=False`，
   任何位置不得出现裸 NaN/Infinity token。
 - 实测的规模边界与两条通道的对比见 [docs/PERFORMANCE.md](./docs/PERFORMANCE.md)。
 
@@ -630,6 +786,11 @@ MCP 返回值是**两段文本**：
 - **`--queue-timeout`**（默认 30 s）只管排队/传输：daemon 客户端 socket
   总上限 = `--queue-timeout` + `--timeout`；排队或传输层到期报
   `SESSION_QUEUE_TIMEOUT`（退 6）。两种 6 的错误码区分见 §3.4。
+- **没给 `--timeout` 时**（2026-12 审核）：daemon 客户端的执行上限按
+  `core.DEFAULT_EXEC_TIMEOUT_SEC` = **3600 s** 兜底（客户端 socket 必须有限，
+  否则请求服务端死掉时客户端永远挂着）。改前这个兜底是 60 s 且未文档化：
+  同一个 90 s 的调用，`--backend engine` 成功、默认快路径却报
+  `SESSION_QUEUE_TIMEOUT`——两条路径的默认语义现在一致（engine 侧不设上限）。
 - 每个后端 `execute()` 都收 per-call `timeout` 覆盖参数（`base.py` 契约），
   daemon 服务端靠它把请求里的 `--timeout` 透传给引擎后端。
 
@@ -661,25 +822,42 @@ base 里的变量，下一次调用仍读得到（修复前实测复现：`run -
 - **并发边界**：若别的客户端在"清空请求"与"正式请求"之间并发写入同一会话，
   仍可能可见——并发共用同一会话本就是调用方需错开的场景（排队锁 /
   `--queue-timeout`，见 §9.6）。
+- **批量逐项清**：`--batch` 走 daemon 一次往返时，**每一项**的清空与正式执行都在
+  同一个请求、同一把执行锁内完成（§8.2），项与项之间同样不共享基础工作区。
+  服务端持有的 engine 后端握着同一个 MATLAB 引擎句柄服务所有请求 ⇒ 基础工作区
+  **必然**跨请求存活（与 `attached` 无关），`workspace_cleared` 如实按三态标注。
+- **清失败必须报错**：预清走与正式调用同一条 `execute()` 通道，而引擎后端把
+  MATLAB 侧的异常写进结果文件并**返回** `{"ok": false}`（不抛）⇒ 调用方必须看
+  `ok`，否则会把"清失败"报成 `workspace_cleared=true`、让脏工作区照跑用户代码。
+  清失败一律抛 `RUNTIME_ERROR`（`error.detail.phase="workspace_clear"`），
+  **绝不静默跳过**——脏工作区跑用户代码正是这条护栏要防的事。
 
 ### 9.8 回包体积上限（P1-8）
 
 - **默认上限 16 MB**（配置 `max_response_bytes` 可调；常量
-  `core.DEFAULT_MAX_RESPONSE_BYTES`）。
+  `core.DEFAULT_MAX_RESPONSE_BYTES`；合法写法与非法即报错的口径同 §9.4）。
 - **计量基准 ＝ 序列化后的 output 字节数**：对 run/script/exec 的
   `output`（value/console/artifacts/workspace）按
   `json.dumps(..., ensure_ascii=False, allow_nan=False)` 的 UTF-8
   字节数计量（与信封序列化同口径），**不是**文件字节数。
 - **超限显式报错**：`OUTPUT_TOO_LARGE`（退出码 4，与 `OUTPUT_TYPE_UNSUPPORTED`
   同属"输出交付不了"族——能力产出的结果无法经信封交付；调用方可通过改调用
-  方式解决），detail 带 `bytes`/`limit_bytes`/`scope`，hint 指引**分块取回**
-  或**让能力把大数据写成文件、用 artifacts 契约取回**（role+sha256 可判定）。
+  方式解决），detail 带 `bytes`/`limit_bytes`/`scope`，hint 指引
+  **让能力把大数据写成文件、用 artifacts 契约取回**（role+sha256 可判定），
+  或**在能力/`--expr` 里自己把结果分块、只回传需要的子集**——本 CLI **没有**
+  回包分页/分块取回原语，hint 不承诺不存在的机制。
   **绝不静默截断**——截断会让调用方拿到残缺结果还以为成功。
 - 选值依据：实测 26 MB 的回包即可把调用方（Agent / MCP 消费者）撑爆；
   16 MB 对正常结果有富余，又能把大病回包拦在信封之外。
 - 覆盖范围：run / script / `run --expr`（exec）三类**执行回包**。
   list/doctor/session 等自省命令的回包不在本上限内（它们的结果由本 CLI
   自己产生，不随用户数据膨胀）。
+- **入参回显不计入、但超限会告警**（2026-12 审核）：信封的 `input`（入参原样
+  回显）与 `provenance.arguments`（按签名排序的同一份实参）**不**计入本上限——
+  它们是调用方自己传进来的（§1 行 5 是契约）。后果是 1e6 标量的入参会让
+  stdout 信封约为入参的 2 倍（两份回显）、完全绕过本上限。现在回显超过同一
+  上限时 `warnings[]` 给 `LARGE_INPUT_ECHO`（点名字节数与上限）：只告警、
+  不改判、不截断，调用方按上限预估内存时须把它算进去。
 
 ### 9.9 ServiceHost 治理（日志回收 ＋ 可选停服）
 

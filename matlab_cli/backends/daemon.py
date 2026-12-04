@@ -11,8 +11,32 @@
 import json
 import socket
 
-from .base import Backend
+from .base import DEFAULT_EXEC_TIMEOUT_SEC, Backend
 from ..errors import CliError
+
+#: 排队期限 <=0 时**连接**仍要给的最小正期限（秒）。
+#: create_connection(timeout=0) 会把 socket 设成非阻塞并立刻抛 BlockingIOError，
+#: 那是"还没连上"而不是"端点没了"；负数更糟（settimeout 直接 ValueError）。
+MIN_CONNECT_TIMEOUT_SEC = 1.0
+
+
+def _recv_line(sock):
+    """读到第一个换行为止，返回它之前的那一段字节（含大回包，O(n)）。
+
+    以前是 `buf += chunk` + `while b"\\n" not in buf`：bytes 不可变，每次追加都
+    把整个缓冲区复制一遍、每轮再把它整个扫一遍 ⇒ O(n²)。实测 18 MB 回包
+    568 ms、60 MB 6.5 s（纯 memcpy 与重扫）；改成 chunk 列表 + 只在新 chunk
+    里找换行后分别是 22 ms / 77 ms。
+    """
+    chunks = []
+    while True:
+        chunk = sock.recv(65536)
+        if not chunk:
+            raise OSError("常驻会话提前关闭了连接")
+        chunks.append(chunk)
+        if b"\n" in chunk:
+            break
+    return b"".join(chunks).split(b"\n", 1)[0]
 
 
 class DaemonBackend(Backend):
@@ -21,7 +45,10 @@ class DaemonBackend(Backend):
     def __init__(self, endpoint=None, timeout=None, queue_timeout=30.0, **kwargs):
         super(DaemonBackend, self).__init__(timeout=timeout, **kwargs)
         self.endpoint = endpoint or None
-        self.queue_timeout = float(queue_timeout or 30.0)
+        # `queue_timeout or 30.0` 会把显式给的 0（"一秒都不等"）悄悄变成 30 秒
+        # ⇒ 用户以为没排队，实际等了半分钟。None 才回落到默认。
+        self.queue_timeout = (30.0 if queue_timeout is None
+                              else float(queue_timeout))
         self.last_queue_wait_ms = None
         self.last_transport = "daemon-socket"
         # 它**就是**附着在常驻会话上的（只是走 socket，不是直接握手）
@@ -59,11 +86,9 @@ class DaemonBackend(Backend):
         """
         def failure(message, hint, retry_safe=False, code="BACKEND_UNAVAILABLE",
                     detail=None):
-            err = CliError(code, message, hint=hint, detail=detail)
+            err = CliError(code, message, hint=hint, detail=detail,
+                           retry_safe=retry_safe)
             err.batch_retry_safe = retry_safe
-            # B8-b：**连接阶段**失败 ⇒ 请求尚未送达 ⇒ 重放安全
-            # （自愈重建会话后可以重试一次；发送后的失败绝不重放）
-            err.retry_safe = retry_safe
             return err
 
         if not self.available():
@@ -74,7 +99,7 @@ class DaemonBackend(Backend):
         port = int(self.endpoint["port"])
         payload = {"op": "batch", "calls": calls}
         deadline = self.queue_timeout + sum(
-            float(call.get("timeout") or self.timeout or 60.0)
+            float(call.get("timeout") or self.timeout or DEFAULT_EXEC_TIMEOUT_SEC)
             for call in calls)
         try:
             sock = socket.create_connection((host, port), timeout=self.queue_timeout)
@@ -87,13 +112,7 @@ class DaemonBackend(Backend):
             sock.settimeout(deadline)
             data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
             sock.sendall(data)
-            buf = b""
-            while b"\n" not in buf:
-                chunk = sock.recv(65536)
-                if not chunk:
-                    raise OSError("常驻会话提前关闭了连接")
-                buf += chunk
-            line = buf.split(b"\n", 1)[0]
+            line = _recv_line(sock)
             resp = json.loads(line.decode("utf-8"))
         except socket.timeout:
             raise failure(
@@ -123,9 +142,10 @@ class DaemonBackend(Backend):
                     "结果不确定，未自动重放；确认会话状态后再由调用方显式重试")
             raise failure(
                 err.get("message") or "常驻会话返回批量失败",
-                "确认会话状态后再由调用方显式重试；未自动重放",
+                err.get("hint") or "确认会话状态后再由调用方显式重试；未自动重放",
                 code=err.get("code") or "BACKEND_UNAVAILABLE",
-                detail=err.get("detail"))
+                detail=err.get("detail"),
+                retry_safe=bool(err.get("retry_safe")))
         results = resp.get("results")
         if not isinstance(results, list):
             raise failure(
@@ -134,16 +154,15 @@ class DaemonBackend(Backend):
         return results
 
     def execute(self, kind, target, args=None, cwd=None, capture=False,
-                timeout=None):
+                timeout=None, nargout=None):
         if not self.available():
             # 端点没了 ⇒ 请求**尚未发送** ⇒ 重放安全（自愈可重建端点后重试）
-            err = CliError(
+            raise CliError(
                 "BACKEND_UNAVAILABLE",
                 "常驻会话没有可用的请求服务端端点",
                 hint="跑 `matlab-cli session restart` 重建会话",
-                detail={"phase": "connect"})
-            err.retry_safe = True
-            raise err
+                detail={"phase": "connect"},
+                retry_safe=True)
         # per-call 覆盖构造时口径；请求体里的 timeout 由常驻服务端透传给
         # 引擎后端（P0-4：此前服务端把它丢掉，--timeout 在快路径失效）
         eff_timeout = self.timeout if timeout is None else timeout
@@ -156,49 +175,71 @@ class DaemonBackend(Backend):
             "cwd": cwd,
             "capture": bool(capture),
             "timeout": eff_timeout,
+            # 要取几个返回值：服务端透传给驱动；驱动会回显 nargout，
+            # 编排层据此识别"常驻会话里的驱动还是旧版"
+            "nargout": 1 if nargout is None else int(nargout),
             # 能力目录：让常驻进程把目录显式加进 MATLAB 路径
             # （否则新加的 +包目录在常驻会话里"未定义函数"）
             "cap_dir": self.cap_dir,
         }
-        # 连接 + 排队 + 执行的总时限：排队超时给**可判定**错误
-        deadline = self.queue_timeout + (eff_timeout or 60.0)
+        # 连接 + 排队 + 执行的总时限：排队超时给**可判定**错误。
+        # 没给 --timeout 时按 DEFAULT_EXEC_TIMEOUT_SEC 兜底（以前是 60 s：
+        # 一个 90 s 的调用在 engine 后端能过、在默认快路径却报超时——两条路径
+        # 的默认语义必须一致）。
+        queue_budget = max(0.0, self.queue_timeout)
+        deadline = queue_budget + (eff_timeout or DEFAULT_EXEC_TIMEOUT_SEC)
+        # 连接期限必须是**正数**：`timeout=0` 会让 create_connection 走非阻塞
+        # 路径并立刻抛 BlockingIOError、负数直接 ValueError；而 BlockingIOError
+        # 落进下面的 `except OSError` 会被判成"连不上端点"+retry_safe ⇒ 编排层
+        # 触发**破坏性自愈**（把我们自己的会话收掉重建）。排队期限归零只该让
+        # 调用方"不等就失败"，不该拆掉一个活着的会话。
+        connect_timeout = max(queue_budget, MIN_CONNECT_TIMEOUT_SEC)
         try:
-            sock = socket.create_connection((host, port), timeout=self.queue_timeout)
+            sock = socket.create_connection((host, port), timeout=connect_timeout)
+        except socket.timeout as e:
+            # 连都连不上（accept 队列满/服务端卡住）⇒ 这是**排队**问题，不是
+            # "端点没了" ⇒ 绝不能 retry_safe（那会触发自愈重建）。
+            raise CliError(
+                "SESSION_QUEUE_TIMEOUT",
+                "连接常驻会话的请求服务端超时（排队期限 %.1f s）：%s"
+                % (queue_budget, e),
+                detail={"endpoint": {"host": host, "port": port},
+                        "phase": "connect", "queue_timeout_sec": queue_budget},
+                hint="同一时刻只有一个调用能占用 MATLAB 引擎；错开并发，"
+                     "或调大 `--queue-timeout`")
         except OSError as e:
             # **连接阶段**失败（请求还没发出去）⇒ 重放安全：
             # 自愈会重建会话/端点，然后重试一次（B8-b，有界）。
-            err = CliError(
+            raise CliError(
                 "BACKEND_UNAVAILABLE",
                 "连不上常驻会话的请求服务端（%s:%s）：%s" % (host, port, e),
                 hint="跑 `matlab-cli session restart` 重建会话",
                 detail={"endpoint": {"host": host, "port": port},
-                        "phase": "connect"})
-            err.retry_safe = True
-            raise err
+                        "phase": "connect"},
+                retry_safe=True)
         try:
             sock.settimeout(deadline)
             data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
             sock.sendall(data)
-            buf = b""
-            while b"\n" not in buf:
-                chunk = sock.recv(65536)
-                if not chunk:
-                    raise OSError("常驻会话提前关闭了连接")
-                buf += chunk
-            line = buf.split(b"\n", 1)[0]
+            line = _recv_line(sock)
             resp = json.loads(line.decode("utf-8"))
         except socket.timeout:
+            # 请求已发出 ⇒ 结果不确定 ⇒ retry_safe 保持默认 False，绝不自动重放
             raise CliError(
                 "SESSION_QUEUE_TIMEOUT",
                 "等待常驻会话处理请求超时（排队 %.0f s + 执行 %.0f s）"
-                % (self.queue_timeout, eff_timeout or 60.0),
+                % (queue_budget, eff_timeout or DEFAULT_EXEC_TIMEOUT_SEC),
                 hint="同一时刻只有一个调用能占用 MATLAB 引擎；"
-                     "错开并发，或调大 `--queue-timeout`")
+                     "错开并发，或调大 `--queue-timeout`。"
+                     "结果不确定，未自动重放——确认 MATLAB 侧是否已跑完再决定是否重试")
         except (OSError, ValueError, UnicodeDecodeError) as e:
+            # 请求已发出（sendall 之后）⇒ MATLAB 可能已经跑过 ⇒ 绝不自动重放。
+            # 以前这里只报 BACKEND_UNAVAILABLE 且不带 retry_safe，编排层的降级链
+            # 会把它当成"后端不可用"换后端**再跑一遍** ⇒ 文件写入等副作用翻倍。
             raise CliError(
                 "BACKEND_UNAVAILABLE",
                 "常驻会话请求失败：%s" % e,
-                hint="跑 `matlab-cli session restart` 重建会话")
+                hint="结果不确定，未自动重放；确认会话与副作用状态后再由调用方显式重试")
         finally:
             try:
                 sock.close()
@@ -210,5 +251,9 @@ class DaemonBackend(Backend):
             raise CliError(
                 err.get("code") or "INTERNAL_ERROR",
                 err.get("message") or "常驻会话返回失败",
-                detail=err.get("detail"))
+                # 服务端给的 hint 更贴具体场景（如连接数已满），没有才回落到字典
+                hint=err.get("hint"),
+                detail=err.get("detail"),
+                # 服务端知道请求有没有送达能力（握手失败=True，已进 MATLAB=False）
+                retry_safe=bool(err.get("retry_safe")))
         return resp.get("result") or {}

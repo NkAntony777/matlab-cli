@@ -1,0 +1,9 @@
+# 机器可读契约由 tools/gen-schemas.py 生成，**恒 LF**（生成器以 newline="\n" 写出）。
+# 不钉死的话：Windows 上生成出 CRLF，git diff --check 会把每一行新增都判成
+# "尾随空白"；core.autocrlf 的机器级设置也会让不同克隆里的行尾各不相同。
+schemas/*.json text eol=lf
+
+# MATLAB 侧驱动与随包示例恒 LF：test_windows.py 断言 .m 不含 CRLF，而
+# core.autocrlf=true 的克隆（GitHub 的 windows runner、Git for Windows 的默认设置）
+# 会在 checkout 时把 LF 全部转成 CRLF ⇒ 不钉住的话任何默认设置的 Windows 克隆都红。
+*.m text eol=lf

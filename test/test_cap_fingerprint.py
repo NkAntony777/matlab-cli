@@ -13,6 +13,7 @@
 import os
 import shutil
 import tempfile
+import time
 import unittest
 
 from matlab_cli import session as session_mod
@@ -72,6 +73,89 @@ class TestCapFingerprintShallow(unittest.TestCase):
         fp = _cap_fingerprint(session_mod, self.top)
         self.assertEqual(
             fp, session_mod.cap_listing_fingerprint(self.top, shallow=False))
+
+
+class TestCapFingerprintCache(unittest.TestCase):
+    """同进程内的 mtime 缓存：快路径每个请求都要算指纹，实测 4.9 ms/次。
+
+    缓存只在**目录早就稳定**时生效（`_CAP_FP_RACY_SEC`）：时间戳粒度有限
+    （Windows 系统时钟 15.6 ms、FAT 2 s），"刚改过的目录"若缓存，改动可能落在
+    同一个粒度里 ⇒ mtime 不变 ⇒ 永久漏检新文件。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="matlab-cli-fpc-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.top = os.path.join(self.tmp, "cap")
+        self.pkg = os.path.join(self.top, "+demo")
+        self.sub = os.path.join(self.top, "sub")
+        os.makedirs(self.pkg)
+        os.makedirs(self.sub)
+        for path in (os.path.join(self.top, "a.m"),
+                     os.path.join(self.pkg, "b.m"),
+                     os.path.join(self.sub, "c.m")):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("function f()\nend\n")
+        session_mod._CAP_FP_CACHE.clear()
+        self.addCleanup(session_mod._CAP_FP_CACHE.clear)
+
+    def _age(self, seconds=3600):
+        for dirpath, _, _ in os.walk(self.top):
+            old = time.time() - seconds
+            os.utime(dirpath, (old, old))
+
+    def test_freshly_changed_dir_is_not_cached(self):
+        session_mod.cap_listing_fingerprint(self.top, shallow=False)
+        self.assertEqual(session_mod._CAP_FP_CACHE, {})
+
+    def test_stable_dir_is_cached_and_reused(self):
+        self._age()
+        first = session_mod.cap_listing_fingerprint(self.top, shallow=False)
+        self.assertIn((os.path.abspath(self.top), False),
+                      session_mod._CAP_FP_CACHE)
+        self.assertEqual(
+            first, session_mod.cap_listing_fingerprint(self.top, shallow=False))
+
+    def test_cached_dir_still_sees_new_package_file(self):
+        self._age()
+        before = session_mod.cap_listing_fingerprint(self.top, shallow=True)
+        with open(os.path.join(self.pkg, "d.m"), "w", encoding="utf-8") as f:
+            f.write("function d()\nend\n")
+        self.assertNotEqual(
+            before, session_mod.cap_listing_fingerprint(self.top, shallow=True))
+
+    def test_cached_dir_still_sees_new_deep_file(self):
+        self._age()
+        before = session_mod.cap_listing_fingerprint(self.top, shallow=False)
+        with open(os.path.join(self.sub, "e.m"), "w", encoding="utf-8") as f:
+            f.write("function e()\nend\n")
+        self.assertNotEqual(
+            before, session_mod.cap_listing_fingerprint(self.top, shallow=False))
+
+    def test_cached_dir_still_sees_removed_dir(self):
+        self._age()
+        before = session_mod.cap_listing_fingerprint(self.top, shallow=False)
+        shutil.rmtree(self.sub)
+        self.assertNotEqual(
+            before, session_mod.cap_listing_fingerprint(self.top, shallow=False))
+
+    def test_immediate_change_after_fresh_scan_is_seen(self):
+        """刚改过的目录不入缓存 ⇒ 紧接着的改动必须被发现。"""
+        before = session_mod.cap_listing_fingerprint(self.top, shallow=True)
+        with open(os.path.join(self.pkg, "d.m"), "w", encoding="utf-8") as f:
+            f.write("function d()\nend\n")
+        self.assertNotEqual(
+            before, session_mod.cap_listing_fingerprint(self.top, shallow=True))
+
+    def test_deep_and_shallow_do_not_share_a_cache_entry(self):
+        self._age()
+        deep = session_mod.cap_listing_fingerprint(self.top, shallow=False)
+        shallow = session_mod.cap_listing_fingerprint(self.top, shallow=True)
+        self.assertNotEqual(deep, shallow)
+        self.assertEqual(
+            deep, session_mod.cap_listing_fingerprint(self.top, shallow=False))
+        self.assertEqual(
+            shallow, session_mod.cap_listing_fingerprint(self.top, shallow=True))
 
 
 if __name__ == "__main__":

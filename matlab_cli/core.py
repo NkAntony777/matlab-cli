@@ -11,19 +11,17 @@ artifacts 的 role+sha256 集 / exceptions）**必然逐字一致**——
 因为它们取自同一段代码、同一份信封。
 """
 
-import hashlib
 import json
 import os
-import shutil
+import re
 import sys
-import tempfile
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 
 from . import discovery
 from . import session as session_mod
 from . import types as type_mod
-from .backends import make_backend
+from .backends.base import DEFAULT_EXEC_TIMEOUT_SEC as _DEFAULT_EXEC_TIMEOUT_SEC
 from .encoding import system_acp
 # SCHEMA_VERSION / canonical_json / verdict 是**故意再导出**的：库入口
 # （from matlab_cli.core import ...）与 cli.py（core.SCHEMA_VERSION）都在用，
@@ -32,7 +30,7 @@ from .envelope import (MAX_JSON_DEPTH, SCHEMA_VERSION,  # noqa: F401
                        canonical_json,  # noqa: F401
                        err_envelope, ok_envelope, scan_json_depth,
                        scan_json_tree, verdict)  # noqa: F401
-from .errors import ERR_CODES, EXIT, EXIT_MEANING, CliError
+from .errors import ERR_CODES, EXIT, EXIT_MEANING, CliError, exit_code_for
 
 # ---------------------------------------------------------------- 路径解析
 #
@@ -115,11 +113,28 @@ DEFAULT_DRIVER_DIR = os.path.join(HERE, "matlab")
 DEFAULT_MAX_ARG_BYTES = 64 * 1024 * 1024
 
 #: **回包**体积上限（默认 16 MB，P1-8）。超了显式报错 OUTPUT_TOO_LARGE
-#: （退 3 + hint），**绝不静默截断**。
+#: （退 4，与 OUTPUT_TYPE_UNSUPPORTED 同属"输出交付不了"族），**绝不静默截断**。
 #: 选值依据：实测 26 MB 的回包就能把调用方（Agent/MCP 消费者）撑爆；
 #: 16 MB 对正常结果（含 1e5 级数值结果）有富余，又能把大病回包拦在
 #: 信封之外；更大的数据按 artifacts 契约走文件（role+sha256 可判定）。
+#: 计量范围只有 `output`（value/console/artifacts/workspace）；信封里回显的
+#: `input` 不计入（它是调用方自己传进来的），但超过同一上限会给
+#: `LARGE_INPUT_ECHO` 告警（见 CONTRACT §9.8）。
 DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+
+#: 没给 `--timeout` 时，daemon 客户端等单次执行的兜底上限（定义与理由见
+#: backends/base.py：以前是 60 s，与 engine 后端的"无限"不一致）。
+DEFAULT_EXEC_TIMEOUT_SEC = _DEFAULT_EXEC_TIMEOUT_SEC
+
+
+def make_backend(name, **kwargs):
+    """后端工厂（薄封装）：注册表按需导入，省掉每次启动约 15 ms 的固定开销。
+
+    刻意保持成模块级函数：`core.make_backend` 是测试与库入口的既有打桩点
+    （`mock.patch.object(core, "make_backend", ...)`）。
+    """
+    from .backends import make_backend as _make_backend
+    return _make_backend(name, **kwargs)
 
 #: 性能基线文件（doctor 引用它，**不写死**性能数字，P2-2）
 PERF_BASELINE_PATH = os.path.join(PROJECT_ROOT, "tools", "perf-baseline.json")
@@ -191,16 +206,19 @@ def default_cap_dirs():
 COMMANDS = {
     "doctor": "环境自检：MATLAB 路径/版本/许可/冷启动耗时/后端可用性/会话状态",
     "list": "能力发现：列出可调用的 .m 函数与脚本（含签名/docstring/sha256/工具箱）",
+    "describe": "单个能力的完整说明：describe <id>（签名/参数类型/输出/docstring/来源/sha256）",
     "run": "调用一个 .m 函数：run <fn> --args '<json>'；批量：run [fn] --batch '<json>'",
     "script": "运行一个 .m 脚本：script <file.m>",
     "session": "常驻共享 MATLAB 会话：session list|start|stop|gc|status",
     "bench": "实测冷启动 vs 热调用延迟",
+    "job": "异步长作业：job submit <fn> …｜status <id>｜result <id>｜cancel <id>｜list｜purge",
     "schema": "导出机器可读契约：schema [--what envelope|errors|type-mapping|all]",
 }
 
 GLOBAL_OPTIONS = {
     "json": "完整 JSON 信封（默认）",
     "text": "人读文本",
+    "human": "人读文本（推荐写法；--text 是别名）",
     "debug": "失败时把堆栈写到 stderr",
     "backend": "执行后端：auto|engine|batch|runmat|fake（默认 auto）",
     "timeout": "单次执行超时秒数（软超时）",
@@ -211,22 +229,43 @@ GLOBAL_OPTIONS = {
     "session": "指定共享 MATLAB 会话名",
     "cwd": "MATLAB 工作目录（默认=脚本/能力所在目录）",
     "keep-workspace": "保留常驻会话基础工作区（默认：每次调用开始清空，见 CONTRACT §9.7）",
+    "capture-workspace": "run/script 用：读回调用结束后基础工作区里的变量（class/size/value）",
     "artifact-dir": "artifact 相对路径的基准目录",
+    "artifact-allow-outside": "run/script 用：允许 artifact 落在允许根目录之外"
+                              "（默认关；越界一律 ARTIFACT_OUTSIDE_ROOT 显式失败）",
     "max-sessions": "并发会话上限（默认 1）",
     "stop-servicehost": "会话结束时顺手停掉 MathWorks Service Host（默认关；"
-                        "会影响 Connector/在线许可/包管理/Copilot/遥测，详见 CONTRACT.md 9.8）",
+                        "会影响 Connector/在线许可/包管理/Copilot/遥测，详见 CONTRACT.md 9.9）",
     "idle-timeout": "会话空闲自动回收阈值秒数（默认 1800）",
-    "strict": "list 用：任一能力签名解析不出即以退出码 4 失败",
+    "auto-session": "没有共享会话时自动拉起常驻会话（默认开；免预热）",
+    "no-auto-session": "关闭自动拉起常驻会话",
+    "detached": "session start 用：后台持有会话，命令立即返回（推荐）",
+    "hold": "session start 用：前台持有会话（阻塞直到会话结束）",
+    "exit-after-call": "session start 用：服务完一次调用就退出（用完即回收，省常驻内存）",
+    "strict": "list 用：任一能力签名解析不出即以退出码 4 失败；"
+              "doctor 用：任一检查项 FAIL 即以退出码 4 失败（默认只报不失败）",
     "brief": "list 用：只输出能力 id 与参数",
+    "filter": "list 用：按 id/relpath 子串过滤（大小写不敏感）",
+    "limit": "list 用：最多返回多少条（配合 --offset 分页）",
+    "offset": "list 用：跳过前多少条（配合 --limit 分页）",
+    "surface": "doctor 用：另报能力面（13 个能力域 + 工具箱/许可探测）",
     "what": "schema 用：导出哪一份契约",
     "args": "run 用：JSON 对象字面量",
+    "args-file": "run 用：JSON 对象文件（大数据必用；Windows 命令行只有 32K；UTF-8 带 BOM 也能读）",
+    "expr": "run 用：任意 MATLAB 代码——**通用执行入口**（与函数名/--args/--args-file 互斥）",
+    "expr-file": "run 用：从文件读 MATLAB 代码（长代码必用；与 --expr 互斥）",
+    "set": "run 用：--set name=<json>，先写入基础工作区再执行（可重复）",
     "batch": "run 用：批量调用 JSON 数组（与 expr/args/args-file/batch-file 互斥）",
     "batch-file": "run 用：批量调用 JSON 数组文件",
-    "name": "session stop 用：会话名",
+    "out-file": "把本次结果写到文件（原子写；stdout 照常输出）",
+    "out-format": "out-file 写什么：envelope（默认，整封）|output|value",
+    "wait": "job result 用：最多等多少秒让作业跑完（省略/0 = 不等）",
+    "name": "session stop/status 用：会话名或别名",
     "alias": "session start 用：稳定别名",
     "calls": "bench 用：热调用样本数",
     "repeat": "bench/doctor 用：重复次数",
     "help": "帮助",
+    "version": "打印版本（JSON 信封）",
 }
 
 #: 规范化后的全局选项默认值
@@ -246,6 +285,7 @@ DEFAULT_OPTIONS = {
     "cwd": None,
     "keep_workspace": False,
     "artifact_dir": None,
+    "artifact_allow_outside": False,
     "max_sessions": None,
     "idle_timeout": None,
     "stop_servicehost": False,
@@ -386,11 +426,19 @@ CAPABILITY_SURFACE = [
 ]
 
 def now_iso():
-    tz = timezone(timedelta(hours=8))
-    return datetime.now(tz).isoformat(timespec="milliseconds")
+    """本机**本地时区**的 ISO 8601 时间戳（带偏移量，机器可判定）。
+
+    以前写死 UTC+8（作者所在时区）：偏移量是真的，但换一台机器它报的
+    仍是北京时间而不是用户的本地时间。`astimezone()` 不带参数 = 本地时区，
+    偏移量照常写进字串 ⇒ 跨时区比较也不歧义。
+    """
+    return datetime.now().astimezone().isoformat(timespec="milliseconds")
 
 
 def _sha256_file(path):
+    # hashlib 只在真要哈希 artifact 时才用（冷路径）⇒ 就地导入，
+    # 每次启动省掉它约 6 ms 的固定开销（连同 shutil/tempfile 共约 25 ms）。
+    import hashlib
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(65536), b""):
@@ -411,7 +459,8 @@ class Ctx(object):
                               if opts.get("registry")
                               else discovery.default_registry_path(self.cap_dir))
         self.driver_dir = DEFAULT_DRIVER_DIR
-        self.matlab_exe = opts.get("matlab") or shutil.which("matlab")
+        self._matlab_opt = opts.get("matlab")
+        self._matlab_exe = None
         self.backend_name = opts.get("backend") or "auto"
         # 可选后端 = 已注册的后端（runmat 只有装了 RunMat 才有）
         from .backends import BACKENDS
@@ -424,6 +473,19 @@ class Ctx(object):
                 path="--backend")
         self.timeout = _as_float(opts.get("timeout"), "--timeout")
         self.queue_timeout = _as_float(opts.get("queue_timeout"), "--queue-timeout")
+        if self.queue_timeout is not None and self.queue_timeout < 0:
+            # 负数既不是"0 秒都不等"也不是超时：settimeout(-1) 会直接抛
+            # ValueError，报成内部错误。显式拒绝。
+            raise CliError(
+                "USAGE_BAD_ARGUMENT",
+                "--queue-timeout 不能是负数：%s" % self.queue_timeout,
+                path="--queue-timeout",
+                # 口径与 CONTRACT §9.6 / daemon 客户端逐字一致：排队与执行合计
+                # 受 "--queue-timeout + --timeout" 约束；连接阶段至少给 1 秒
+                # （create_connection(timeout=0) 会走非阻塞路径，那是另一种病）。
+                hint="排队与执行的总时限 = --queue-timeout + --timeout；"
+                     "0 = 不为排队留时间（连接阶段仍至少给 1 秒）；"
+                     "正数 = 排队与传输最多等这么多秒")
         # 免预热：默认自动拉起常驻会话（可用 --no-auto-session 关掉）
         self.auto_session = bool(opts.get("auto_session", True)) \
             and not bool(opts.get("no_auto_session", False))
@@ -433,6 +495,7 @@ class Ctx(object):
         self.session_name = opts.get("session")
         self.cwd = opts.get("cwd")
         self.artifact_dir = opts.get("artifact_dir")
+        self.artifact_allow_outside = bool(opts.get("artifact_allow_outside"))
         self.mode = None
         self.daemon_endpoint = None
         # P1-11：auto 路径拿不到 daemon 端点时的**端点丢失记录**
@@ -445,6 +508,27 @@ class Ctx(object):
         self._info = None
         self._registry = None
         self._lock = None
+
+    @property
+    def matlab_exe(self):
+        """`--matlab` 给了就直接用；否则**首次被读时**才去 PATH 里找。
+
+        改前在 __init__ 里无条件 `shutil.which("matlab")`：每个命令（哪怕
+        `--version` / `schema` / `list`）都要付一次 shutil 导入（13 ms）＋
+        一遍 PATH 扫描，而只有真要起 MATLAB 的路径才用得上这个值。
+        """
+        if self._matlab_exe is None:
+            if self._matlab_opt:
+                self._matlab_exe = self._matlab_opt
+            else:
+                import shutil
+                self._matlab_exe = shutil.which("matlab")
+        return self._matlab_exe
+
+    @matlab_exe.setter
+    def matlab_exe(self, value):
+        self._matlab_exe = value
+        self._matlab_opt = value
 
     def _resolve_cap_dirs(self, opts):
         """能力目录列表：显式指定优先（可多个，用 ; 或 , 分隔），否则用默认集合。"""
@@ -833,12 +917,44 @@ def build_provenance(ctx, kind, backend_name, target=None, cap=None, args=None,
 CANONICAL_ROLES = ("figure", "data", "log", "report", "other")
 
 
+def _artifact_roots(ctx, cwd):
+    """artifact 允许落地的根目录（realpath + normcase 归一，便于前缀比较）。"""
+    import tempfile  # 只有真收集 artifact 时才用（冷路径）
+    roots = []
+    for p in (getattr(ctx, "artifact_dir", None), cwd,
+              getattr(ctx, "cwd", None), getattr(ctx, "cap_dir", None),
+              tempfile.gettempdir()):
+        if p:
+            roots.append(os.path.normcase(os.path.realpath(p)))
+    return roots
+
+
+def _within_roots(full, roots):
+    """``full`` 是否落在某个根目录**之内**（含根本身）。
+
+    比的是 realpath，所以符号链接指到根外一样算越界 —— 否则一个指向
+    ``C:\\Windows\\System32`` 的链接就能把哈希泄漏出去。
+    """
+    real = os.path.normcase(os.path.realpath(full))
+    for root in roots:
+        if real == root or real.startswith(root.rstrip(os.sep) + os.sep):
+            return True
+    return False
+
+
 def collect_artifacts(value, ctx, cap=None, cwd=None):
     """从函数返回值里收集 artifact。
 
     约定：函数返回值是结构体且含 `artifacts` 字段时，
     `artifacts` 是 {role, path} 的数组（路径相对 --artifact-dir 解析）。
     CLI 负责补上 sha256 与字节数 ⇒ **role+sha256 集**可判定。
+
+    路径必须落在允许的根目录内（--artifact-dir / 工作目录 / 能力目录 /
+    系统临时目录）。修复前**完全不校验**：能力只要在返回值里写一个绝对路径
+    或 `../../..`，CLI 就会去读并哈希本机任意文件，把"存在性 + 字节数 +
+    sha256"泄漏进信封 —— 一个只能调用能力的 Agent 借此就能探测宿主机文件。
+    越界一律 `ARTIFACT_OUTSIDE_ROOT` 显式失败（不静默跳过）；确实需要读
+    根外文件时用 `--artifact-allow-outside` 显式豁免。
 
     :return: (artifacts, warnings)
     """
@@ -853,6 +969,8 @@ def collect_artifacts(value, ctx, cap=None, cwd=None):
     if isinstance(items, dict):
         items = [items]
     base = ctx.artifact_dir or (cwd if cwd is not None else (ctx.cwd or ctx.cap_dir))
+    allow_outside = bool(getattr(ctx, "artifact_allow_outside", False))
+    roots = _artifact_roots(ctx, cwd)
     out = []
     for item in items:
         if not isinstance(item, dict):
@@ -872,6 +990,14 @@ def collect_artifacts(value, ctx, cap=None, cwd=None):
                 "message": "artifact role %r 不在规范集合 %s 里，已原样保留"
                            % (role, ", ".join(CANONICAL_ROLES)),
             })
+        if not allow_outside and not _within_roots(full, roots):
+            raise CliError(
+                "ARTIFACT_OUTSIDE_ROOT",
+                "artifact 路径越出允许的根目录：%s" % full,
+                path=full,
+                detail={"role": role, "declared_path": path,
+                        "resolved_path": full, "allowed_roots": roots},
+            )
         if not os.path.isfile(full):
             raise CliError(
                 "ARTIFACT_MISSING",
@@ -891,7 +1017,34 @@ def collect_artifacts(value, ctx, cap=None, cwd=None):
 
 # ---------------------------------------------------------------- 命令：list
 
-def cmd_list(ctx, positionals, opts):
+def _cap_entry(cap):
+    """能力条目的**唯一**形状（list 与 describe 共用，键集合由 test_p2 §3.20 锁）。"""
+    item = {
+        "id": cap.get("id"),
+        "kind": cap.get("kind"),
+        "file": cap.get("file"),
+        "relpath": cap.get("relpath"),
+        "signature": cap.get("signature"),
+        "signature_error": cap.get("signature_error"),
+        "docstring": cap.get("docstring"),
+        "sha256": cap.get("sha256"),
+        "bytes": cap.get("bytes"),
+        "toolboxes": cap.get("toolboxes"),
+        "params": cap.get("params") or [],
+        "outputs": cap.get("outputs") or [],
+        "params_declared": cap.get("params_declared") or {},
+    }
+    if cap.get("description"):
+        item["description"] = cap["description"]
+    return item
+
+
+def _scan_capabilities(ctx):
+    """扫描能力目录 -> (registry, caps, broken, warnings, id -> [relpath])。
+
+    list 与 describe 必须用**同一份**扫描与告警口径，否则两个命令会给出
+    互相矛盾的"能力是否存在"结论。
+    """
     reg = ctx.registry()
     caps = discovery.scan_dirs(ctx.cap_dirs, reg, shallow=ctx.shallow_dirs)
     warnings = []
@@ -913,6 +1066,27 @@ def cmd_list(ctx, positionals, opts):
                 "message": "能力 id %s 出现在多个文件：%s（取第一个）"
                            % (cap_id, ", ".join(paths)),
             })
+    return reg, caps, broken, warnings, seen
+
+
+def _nonneg_int(opts, key, flag):
+    """把 --limit / --offset 规范成非负整数（非法即显式报错，绝不静默取整）。"""
+    raw = opts.get(key)
+    if raw is None or raw == "":
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise CliError("USAGE_BAD_ARGUMENT",
+                       "%s 必须是非负整数：%r" % (flag, raw), path=flag)
+    if value < 0:
+        raise CliError("USAGE_BAD_ARGUMENT",
+                       "%s 不能为负：%d" % (flag, value), path=flag)
+    return value
+
+
+def cmd_list(ctx, positionals, opts):
+    reg, caps, broken, warnings, _seen = _scan_capabilities(ctx)
     if broken and opts.get("strict"):
         first = broken[0]
         raise CliError(
@@ -921,35 +1095,117 @@ def cmd_list(ctx, positionals, opts):
             path=first.get("file"),
             detail={"broken": [c.get("relpath") for c in broken]},
         )
-    payload_caps = []
-    for cap in caps:
-        item = {
-            "id": cap.get("id"),
-            "kind": cap.get("kind"),
-            "file": cap.get("file"),
-            "relpath": cap.get("relpath"),
-            "signature": cap.get("signature"),
-            "signature_error": cap.get("signature_error"),
-            "docstring": cap.get("docstring"),
-            "sha256": cap.get("sha256"),
-            "bytes": cap.get("bytes"),
-            "toolboxes": cap.get("toolboxes"),
-            "params": cap.get("params") or [],
-            "outputs": cap.get("outputs") or [],
-            "params_declared": cap.get("params_declared") or {},
-        }
-        if cap.get("description"):
-            item["description"] = cap["description"]
-        payload_caps.append(item)
+    payload_caps = [_cap_entry(c) for c in caps]
+    # 过滤必须在**投影之前**做：`--brief` 的投影只留 {id, params}，relpath 已经
+    # 丢掉，先投影再过滤 ⇒ `--filter <路径>` 恒为空，而 `--filter none` 会因为
+    # `str(None).lower() == "none"` 命中**全部**能力。
+    needle = (opts.get("filter") or "").strip().lower()
+    if needle:
+        payload_caps = [c for c in payload_caps
+                        if needle in str(c.get("id") or "").lower()
+                        or needle in str(c.get("relpath") or "").lower()]
     if opts.get("brief"):
         payload_caps = [{"id": c["id"], "params": c["params"]} for c in payload_caps]
+    # 分页在过滤之后：total 是"过滤后、分页前"的条数，
+    # 调用方据此判断还有没有下一页（count 只是这一页的条数）。
+    total = len(payload_caps)
+    limit = _nonneg_int(opts, "limit", "--limit")
+    offset = _nonneg_int(opts, "offset", "--offset") or 0
+    if offset:
+        payload_caps = payload_caps[offset:]
+    if limit is not None:
+        payload_caps = payload_caps[:limit]
+    echo = {"cap_dir": ctx.cap_dir, "cap_dirs": ctx.cap_dirs,
+            "registry": (reg or {}).get("path"),
+            "brief": bool(opts.get("brief")), "strict": bool(opts.get("strict"))}
+    # 只在真用了才回显：默认信封保持与旧版逐字一致（CLI↔MCP 比对不引入噪声）。
+    if needle:
+        echo["filter"] = opts.get("filter")
+    if limit is not None:
+        echo["limit"] = limit
+    if offset:
+        echo["offset"] = offset
     return ok_envelope(
         type_="capability-list",
         provider="matlab-cli",
-        input_={"cap_dir": ctx.cap_dir, "cap_dirs": ctx.cap_dirs,
-                "registry": (reg or {}).get("path"),
-                "brief": bool(opts.get("brief")), "strict": bool(opts.get("strict"))},
+        input_=echo,
         output={"capabilities": payload_caps, "count": len(payload_caps),
+                "total": total,
+                "cap_dir": ctx.cap_dir, "cap_dirs": ctx.cap_dirs,
+                "registry": (reg or {}).get("path"),
+                "signature_unparsable": [c.get("relpath") for c in broken]},
+        warnings=warnings,
+        provenance={"kind": "source-scan", "provider": "matlab-cli",
+                    "evidence": [ctx.cap_dir], "residual": None,
+                    "registry": (reg or {}).get("path")},
+    )
+
+
+def _args_skeleton(entry):
+    """按签名给出**占位**入参模板（值是 `<类型>` 字符串，必须由调用方替换）。"""
+    declared = entry.get("params_declared") or {}
+    skeleton = {}
+    for name in entry.get("params") or []:
+        info = declared.get(name)
+        kind = info.get("type") if isinstance(info, dict) else None
+        if name == "varargin":
+            # varargin 的实参必须是 **JSON 数组**（见 _prepare_run）；给字符串占位符
+            # 等于发一个照抄必然 INPUT_INVALID_VALUE 的模板。
+            skeleton[name] = ["<%s>" % (kind or "any")]
+            continue
+        skeleton[name] = "<%s>" % (kind or "any")
+    return skeleton
+
+
+def cmd_describe(ctx, positionals, opts):
+    """单个能力的完整说明：Agent 只想知道"这**一个**怎么调"时不必拉全量 list。"""
+    if not positionals:
+        raise CliError("USAGE_MISSING_ARGUMENT", "用法：describe <能力 id>")
+    cap_id = positionals[0]
+    reg, caps, broken, warnings, seen = _scan_capabilities(ctx)
+    matches = [c for c in caps if c.get("id") == cap_id]
+    if not matches:
+        near = sorted(i for i in seen if cap_id.lower() in i.lower())[:10]
+        raise CliError(
+            "USAGE_UNKNOWN_CAPABILITY",
+            "未找到能力：%s" % cap_id,
+            path=cap_id,
+            detail={"candidates": near, "cap_dirs": ctx.cap_dirs,
+                    "total_capabilities": len(seen)},
+            hint="跑 `matlab-cli list` 看已登记的能力；"
+                 "id 是函数名（包函数写成 pkg.fn，类方法写成 Cls.method）")
+    entry = _cap_entry(matches[0])
+    if entry.get("signature_error"):
+        # 与 `run`（find_capability）逐字一致：签名解析不出来就不是"能调的能力"。
+        # describe 绝不能一边 ok + 给调用模板，一边让 run 必然失败（两个命令对
+        # 同一个能力给出矛盾结论）。
+        raise CliError(
+            "CAPABILITY_SIGNATURE_UNPARSABLE",
+            entry["signature_error"]["message"],
+            path=entry.get("file"),
+            hint=entry["signature_error"].get("hint"),
+        )
+    paths = [c.get("relpath") for c in matches]
+    if len(matches) > 1:
+        warnings.append({
+            "code": "DUPLICATE_CAPABILITY_ID",
+            "message": "能力 id %s 出现在多个文件：%s（取第一个）"
+                       % (cap_id, ", ".join(paths)),
+        })
+    skeleton = _args_skeleton(entry)
+    skeleton_json = json.dumps(skeleton, ensure_ascii=False)
+    return ok_envelope(
+        type_="capability-describe",
+        provider="matlab-cli",
+        input_={"id": cap_id, "cap_dir": ctx.cap_dir, "cap_dirs": ctx.cap_dirs,
+                "registry": (reg or {}).get("path")},
+        output={"id": cap_id, "capability": entry, "paths": paths,
+                "call": {
+                    "cli": "matlab-cli run %s --args '%s'" % (cap_id, skeleton_json),
+                    "mcp": {"tool": "matlab_run",
+                            "arguments": {"fn": cap_id, "args": skeleton_json}},
+                    "note": "args 里的 <类型> 是占位符，按 params_declared 换成真实值",
+                },
                 "cap_dir": ctx.cap_dir, "cap_dirs": ctx.cap_dirs,
                 "registry": (reg or {}).get("path"),
                 "signature_unparsable": [c.get("relpath") for c in broken]},
@@ -1020,6 +1276,27 @@ def _is_dead_session_error(err):
             or "会话不可用" in msg)
 
 
+def _annotate_uncertain(err):
+    """把"结果不确定、未自动重放"写进错误——调用方必须知道别盲目重发。
+
+    只有在**本可以自动重放但我们拒绝**时才调用：请求可能已经送达 MATLAB，
+    换后端再跑一遍会重复副作用（文件写入、外部调用），并把第一次那个
+    不确定的结果掩盖掉。宁可显式报不确定，也绝不替调用方偷偷再跑一遍。
+    """
+    note = ("结果不确定：请求可能已送达 MATLAB，未自动重放；"
+            "确认副作用状态后再由调用方显式重试")
+    if note not in (err.hint or ""):
+        err.hint = ("%s。%s" % (err.hint, note)) if err.hint else note
+    # detail 是自由对象（CONTRACT §1.3）：补两个可判定字段，让编排层/Agent
+    # 能程序化识别"结果不确定"，而不是靠匹配 hint 里的中文。
+    if err.detail is None:
+        err.detail = {}
+    if isinstance(err.detail, dict):
+        err.detail.setdefault("outcome", "uncertain")
+        err.detail.setdefault("replayed", False)
+    return err
+
+
 def _touch_used_session(backend):
     """刷新本次调用所用共享会话的 last_used_at（P1-2）。
 
@@ -1082,6 +1359,8 @@ def _clear_session_workspace(backend):
     ~160 ms（284→447 ms）⇒ 性能回归，不许。摘掉后服务端跳过
     ensure_path，预清只剩一次 socket 往返 + 一次 feval。
     """
+    import shutil  # 冷路径：只有真要预清工作区时才用
+    import tempfile
     td = tempfile.mkdtemp(prefix="matlab-cli-clear-")
     saved_cap_dir = getattr(backend, "cap_dir", None)
     try:
@@ -1091,7 +1370,17 @@ def _clear_session_workspace(backend):
         if backend.name == "daemon":
             backend.cap_dir = None
         try:
-            backend.execute("exec", code_file, {}, cwd=None, capture=False)
+            out = backend.execute("exec", code_file, {}, cwd=None,
+                                  capture=False)
+            # 引擎后端把 MATLAB 侧的异常写进结果文件并**返回**（不抛）⇒ 不看
+            # ok 就会把"清失败"报成 workspace_cleared=true，脏工作区照跑
+            # 用户代码（正是这条护栏要防的事）。
+            if isinstance(out, dict) and out.get("ok") is False:
+                raise CliError(
+                    "RUNTIME_ERROR",
+                    "预清工作区失败：%s" % (out.get("message") or "未知错误"),
+                    detail={"identifier": out.get("identifier"),
+                            "phase": "workspace_clear"})
         finally:
             if backend.name == "daemon":
                 backend.cap_dir = saved_cap_dir
@@ -1135,7 +1424,7 @@ def _clear_workspace_before_call(backend, keep_workspace, kind="run",
 
 
 def _execute(ctx, kind, target, args, cwd=None, capture=False,
-              cap_dir=None, keep_workspace=False):
+              cap_dir=None, keep_workspace=False, nargout=None):
     """跑一次 MATLAB，返回 (out, backend, mode, warnings, cleared)。
 
     `cleared`（P2-8）：True=调用前已清空基础工作区；False=--keep-workspace
@@ -1201,9 +1490,17 @@ def _execute(ctx, kind, target, args, cwd=None, capture=False,
             # P2-8：调用开始前按语义处置基础工作区（默认清空）。
             # 放在 execute 之前 ⇒ 清与跑之间没有别的调用能插队
             # （daemon：服务端串行；engine 附着：还在同一把客户端锁内）。
-            cleared = _clear_workspace_before_call(
-                backend, keep_workspace, kind, capture)
-            out = backend.execute(kind, target, args, cwd=cwd, capture=capture)
+            try:
+                cleared = _clear_workspace_before_call(
+                    backend, keep_workspace, kind, capture)
+            except CliError as clear_err:
+                # 预清失败 ⇒ 能力**一次都没跑过**，而 `clear` 本身无副作用
+                # （只清基础工作区变量）⇒ 重放安全，降级/自愈照常进行。
+                # 不标这个，闸门会把"连不上常驻会话"误判成结果不确定。
+                clear_err.retry_safe = True
+                raise
+            out = backend.execute(kind, target, args, cwd=cwd, capture=capture,
+                                  nargout=nargout)
             # P1-2：调用结束后刷新 last_used_at（成功/失败都算"最近使用"，
             # 口径见 session.touch 与 CONTRACT §9.2）——空闲回收按"距最近
             # 一次使用"判定；修复前 touch() 无任何调用点 ⇒ 实际按注册时间计，
@@ -1233,6 +1530,22 @@ def _execute(ctx, kind, target, args, cwd=None, capture=False,
             nxt = None
             if e.code == "BACKEND_UNAVAILABLE" and ctx.backend_name == "auto":
                 nxt = ctx.next_backend()
+            # ② 会话/引擎连接已经死了 -> **自愈并重试一次**
+            #    （实测：会话被 stop 掉、或成了孤儿时，引擎会报
+            #     "MATLAB 调用失败：Unknown exception" —— 重建会话即可）
+            dead_session = (attempt == 1 and ctx.backend_name == "auto"
+                            and _is_dead_session_error(e))
+            # **重放闸门**（唯一事实源：CliError.retry_safe）。
+            # 只有"请求确定还没送达能力"的失败才允许自动重放/降级；一旦
+            # 请求可能已经进了 MATLAB，换后端再跑一遍就会**重复副作用**
+            # （文件写入、外部调用）并把第一次那个不确定的结果掩盖掉。
+            # 以前这里只看错误码 ⇒ daemon 发送后的断连、引擎调用中途的
+            # "Unknown exception" 都会被自动重跑一遍。
+            if (nxt is not None or dead_session) and not getattr(
+                    e, "retry_safe", False):
+                _annotate_uncertain(e)
+                _touch_used_session(backend)
+                raise
             if nxt is not None:
                 degraded = True
                 msg = "%s 后端不可用（%s），已降级到 %s 后端" % (
@@ -1266,11 +1579,7 @@ def _execute(ctx, kind, target, args, cwd=None, capture=False,
                         pass
                 backend = ctx.switch_to_backend(nxt)
                 continue
-            # ② 会话/引擎连接已经死了 -> **自愈并重试一次**
-            #    （实测：会话被 stop 掉、或成了孤儿时，引擎会报
-            #     "MATLAB 调用失败：Unknown exception" —— 重建会话即可）
-            if (attempt == 1 and ctx.backend_name == "auto"
-                    and _is_dead_session_error(e)):
+            if dead_session:
                 try:
                     session_mod.heal()
                 except Exception:
@@ -1308,6 +1617,29 @@ _ERROR_CLASS_CODES = {
 }
 
 
+#: 驱动 `mc_errstack.m` 把每帧压成 `<file>:<line> (<name>)` 字符串
+#: （jsonencode 编不了 struct 数组）；这里把它**还原**成结构化帧，
+#: 让调用方不必自己再写一遍字符串解析。
+_STACK_FRAME_RE = re.compile(r"^(?P<file>.*):(?P<line>\d+)\s+\((?P<name>[^()]*)\)$")
+
+
+def _structured_stack(stack):
+    """把 MATLAB 栈帧整理成结构化列表；解析不出的帧**原样保留**，绝不丢。"""
+    frames = []
+    for item in stack or []:
+        if isinstance(item, dict):
+            frames.append(dict(item))
+            continue
+        m = _STACK_FRAME_RE.match(str(item).strip())
+        if m:
+            frames.append({"file": m.group("file"),
+                           "line": int(m.group("line")),
+                           "name": m.group("name")})
+        else:
+            frames.append({"raw": str(item)})
+    return frames
+
+
 def _raise_runtime(out, target):
     """把 MATLAB 侧的失败翻译成**稳定错误码**（绝不只给人类文本）。"""
     if out.get("ok"):
@@ -1322,14 +1654,20 @@ def _raise_runtime(out, target):
             "stack": out.get("stack") or [],
         })
     code = _ERROR_CLASS_CODES.get(out.get("error_class") or "runtime", "RUNTIME_ERROR")
+    detail = {"exceptions": exceptions,
+              "identifier": exc,
+              "error_class": out.get("error_class"),
+              "stack": out.get("stack") or []}
+    if detail["stack"]:
+        detail["stack_frames"] = _structured_stack(detail["stack"])
+    # 驱动在多返回值编码失败时会点名是第几个（绝不静默丢）
+    if out.get("output_index") is not None:
+        detail["output_index"] = out.get("output_index")
     raise CliError(
         code,
         "MATLAB 报错：%s" % msg,
         path=target,
-        detail={"exceptions": exceptions,
-                "identifier": exc,
-                "error_class": out.get("error_class"),
-                "stack": out.get("stack") or []},
+        detail=detail,
     )
 
 
@@ -1341,9 +1679,13 @@ def _declared_types(cap):
     return out
 
 
-def _validate_args(args, where="--args"):
+def _validate_args(args, where="--args", sink=None):
     """入参体检 + 体积：**一次**完成嵌套深度（P0-2）、非有限值（P0-5）、
     规模上限（§9.4）三项；三项都显式报错给 code，不静默截断/降级。
+
+    :param sink: 可选 dict；给出时把算好的字节数记到 ``sink["bytes"]``——
+        调用方（_finish_run）据此判断入参回显是否过大，**不必再序列化一遍**
+        （1e6 标量要多付 ~200 ms）。
 
     为什么合并（2026-11-30 P1 护栏/基线线）：改前是
     scan_json_tree（逐元素 Python 循环）＋ json.dumps（算体积）**两遍**
@@ -1377,8 +1719,10 @@ def _validate_args(args, where="--args"):
             "%s 的 JSON 嵌套超过 %d 层上限（序列化时即超出）"
             % (where, MAX_JSON_DEPTH),
             hint="把嵌套结构拆平或分块传参（数据大可改用 --args-file）")
-    limit = int(load_config().get("max_arg_bytes") or DEFAULT_MAX_ARG_BYTES)
+    limit = _arg_limit()
     size = len(blob.encode("utf-8"))
+    if sink is not None:
+        sink["bytes"] = size
     if size > limit:
         raise CliError(
             "INPUT_TOO_LARGE",
@@ -1390,27 +1734,145 @@ def _validate_args(args, where="--args"):
     return size
 
 
+#: `<状态目录>/config.json` 里体积上限的合法写法：正整数（字节），或
+#: `<数><单位>`（b/k/kb/m/mb/g/gb，不区分大小写，可带空格，如 `"64mb"`）。
+_BYTE_LIMIT_UNITS = {
+    "b": 1, "k": 1024, "kb": 1024,
+    "m": 1024 ** 2, "mb": 1024 ** 2,
+    "g": 1024 ** 3, "gb": 1024 ** 3,
+}
+
+_BYTE_LIMIT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([a-z]*)\s*$", re.IGNORECASE)
+
+
+def _parse_byte_limit(raw):
+    """把配置里的体积上限解析成正整数字节数；非法值返回 None。
+
+    非法值必须**显式报错**（见 `_config_byte_limit`），不能静默回退或截断：
+      * 负数 / 0 ⇒ 上限为负，每一次调用都会被判成 INPUT_TOO_LARGE /
+        OUTPUT_TOO_LARGE（"配置写错"被伪装成"数据太大"）；
+      * `1.5` / `true` ⇒ `int()` 静默截成 1 字节，同样让所有调用失败；
+      * 认不出的字符串 ⇒ 静默回退默认值，用户以为配置生效了（"64mb" 原来
+        就是这样被悄悄忽略的，回包上限仍是默认 16 MB）。
+    """
+    if isinstance(raw, bool):            # bool 是 int 子类：true 不该等于 1 字节
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    if isinstance(raw, float):
+        if raw <= 0 or not raw.is_integer():
+            return None
+        return int(raw)
+    if not isinstance(raw, str):
+        return None
+    m = _BYTE_LIMIT_RE.match(raw)
+    if not m:
+        return None
+    unit_key = m.group(2).lower()
+    unit = 1 if not unit_key else _BYTE_LIMIT_UNITS.get(unit_key)
+    if unit is None:
+        return None
+    digits = m.group(1)
+    num = float(digits) if "." in digits else int(digits)
+    value = num * unit
+    if isinstance(value, float):
+        if not value.is_integer():
+            return None
+        value = int(value)
+    return value if value > 0 else None
+
+
+def _config_byte_limit(key, default):
+    """读配置里的体积上限；没配用默认值，**配错就报错**（不静默回退）。"""
+    raw = load_config().get(key)
+    if raw is None:
+        return default
+    value = _parse_byte_limit(raw)
+    if value is None:
+        raise CliError(
+            "USAGE_BAD_ARGUMENT",
+            "配置 %s 的取值 %r 非法：必须是正整数（字节）或 <数><b|k|kb|m|mb|g|gb>"
+            "（如 67108864 / \"64mb\"）" % (key, raw),
+            path=os.path.join(session_mod.state_dir(), "config.json"),
+            detail={"config_key": key, "value": raw, "default_bytes": default},
+            hint="改 <状态目录>/config.json 里的 %s，或删掉该项用默认值 %d 字节"
+                 % (key, default),
+            retry_safe=True)
+    return value
+
+
+def _arg_limit():
+    # 入参体积上限（配置 max_arg_bytes 可调，默认 DEFAULT_MAX_ARG_BYTES）。
+    return _config_byte_limit("max_arg_bytes", DEFAULT_MAX_ARG_BYTES)
+
+
+def _read_bounded(path, source):
+    """按入参上限读文件：**先判大小再读**，绝不把超大文件整个塞进内存。
+
+    修复前 `--args-file` / `--batch-file` 都是 `f.read()` 整读，读完才在
+    `_enforce_arg_cap` 里判上限 —— 把一个 50 GB 的文件（或管道/设备）指过来
+    就能让本进程先把内存吃光，上限形同虚设。现在两道闸：
+      ① `getsize` 先判（普通文件根本不开读）；
+      ② 读也只读 `limit + 1` 字节 —— 大小会说谎的场景（管道、正在被追加的
+         文件）同样有界。
+    """
+    limit = _arg_limit()
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        size = None
+    if size is not None and size > limit:
+        raise _too_large(source, size, limit)
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(limit + 1)
+    except OSError as e:
+        raise CliError("USAGE_BAD_ARGUMENT",
+                       "读不到 %s：%s" % (source, e), path=source)
+    if len(raw) > limit:
+        raise _too_large(source, len(raw), limit)
+    try:
+        # utf-8-sig：Windows PowerShell 5.1 的 `Set-Content -Encoding utf8`
+        # 会写 UTF-8 BOM，普通 utf-8 读会让 json.loads 报 "Unexpected UTF-8 BOM"；
+        # utf-8-sig 对无 BOM 的文件完全等价。
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError as e:
+        raise CliError("INPUT_INVALID_JSON",
+                       "%s 不是合法 UTF-8：%s" % (source, e), path=source,
+                       hint="把 JSON 文件保存为 UTF-8（可带 BOM）后重试")
+
+
+def _too_large(source, size, limit):
+    return CliError(
+        "INPUT_TOO_LARGE",
+        "%s 有 %.1f MB，超过上限 %.1f MB（未读取）"
+        % (source, size / 1048576.0, limit / 1048576.0),
+        path=source,
+        detail={"bytes": size, "limit_bytes": limit, "scope": source},
+        hint="把数据分块传（每块单独调用），"
+             "或调大配置 <状态目录>/config.json 里的 max_arg_bytes")
+
+
 def _response_limit():
     # 回包体积上限（配置 max_response_bytes 可调，默认 DEFAULT_MAX_RESPONSE_BYTES）。
-    try:
-        return int(load_config().get("max_response_bytes")
-                   or DEFAULT_MAX_RESPONSE_BYTES)
-    except (TypeError, ValueError):
-        return DEFAULT_MAX_RESPONSE_BYTES
+    return _config_byte_limit("max_response_bytes", DEFAULT_MAX_RESPONSE_BYTES)
 
 
 def _enforce_response_cap(output, where):
     # **回包体积上限**（P1-8）：超限显式报错，绝不静默截断。
     # 口径与入参侧 INPUT_TOO_LARGE 对称：按 json.dumps(output) 的
     # UTF-8 字节数计量（同 canonical_json 的 ensure_ascii=False 口径），
-    # 超过上限抛 OUTPUT_TOO_LARGE（退 3），detail 带 bytes/limit_bytes，
-    # hint 指引分块或改走 artifacts。
+    # 超过上限抛 OUTPUT_TOO_LARGE（退 4），detail 带 bytes/limit_bytes，
+    # hint 指引改走 artifacts 或让能力自己把结果分块（本 CLI **没有**回包
+    # 分页/分块取回原语，hint 里不能承诺一个不存在的能力）。
     try:
         blob = json.dumps(output, ensure_ascii=False, allow_nan=False)
     except ValueError:
         # 非有限值：信封方向由 canonical_json 兜底（§1.6），此处不重复判定。
         raise
-    size = len(blob.encode("utf-8"))
+    # 纯 ASCII（数值/英文）时 UTF-8 字节数 = 字符数，省掉一次整块 encode 拷贝
+    # （1e6 个数值实测约 5 ms）；含非 ASCII 才真编码。
+    size = len(blob) if blob.isascii() else len(blob.encode("utf-8"))
     limit = _response_limit()
     if size > limit:
         raise CliError(
@@ -1418,12 +1880,67 @@ def _enforce_response_cap(output, where):
             "%s 的回包 %.1f MB 超过上限 %.1f MB"
             % (where, size / 1048576.0, limit / 1048576.0),
             detail={"bytes": size, "limit_bytes": limit, "scope": "output"},
-            hint="把结果分块取回（每次取一段），或让能力把大数据写成文件、"
-                 "用 artifacts 契约取回（role+sha256 可判定）；"
+            hint="让能力把大数据写成文件、用 artifacts 契约取回"
+                 "（role+sha256 可判定），或在能力/--expr 里先自己把结果分块、"
+                 "只回传需要的子集（本 CLI 没有回包分页原语）；"
                  "确需更大回包可调大 <状态目录>/config.json 里的 "
                  "max_response_bytes（默认 %d MB）"
                  % (DEFAULT_MAX_RESPONSE_BYTES // (1024 * 1024)))
     return size
+
+
+def _fmt_bytes(n):
+    """>=1 MB 用 MB，否则用 KB（上限调得很小时 "0.0 MB 超过 0.0 MB" 没法读）。"""
+    if n >= 1048576:
+        return "%.1f MB" % (n / 1048576.0)
+    return "%.1f KB" % (n / 1024.0)
+
+
+def _warn_large_input_echo(warnings, echo, args_bytes=None):
+    """信封里回显的入参（`input`）超过回包上限 ⇒ 给 `LARGE_INPUT_ECHO` 告警。
+
+    为什么要有这条：回包上限（§9.8）只量 `output`，而信封还带着 `input`
+    （调用方传的入参原样回显）与 `provenance.arguments`（按签名排序的同一份
+    实参）⇒ 1e6 标量的入参会让 stdout 信封膨胀到入参的 ~2 倍，**完全绕过**
+    专为保护 Agent 设的上限。回显是契约（§1 行 5），不能悄悄删；但调用方
+    必须**知情**：告警点名字节数，并建议大数据走 `--args-file` + 让能力把
+    结果写文件（artifacts）。只告警、不改判、不截断。
+
+    :param echo: 回显对象（`input`）
+    :param args_bytes: 已算好的字节数（_validate_args 的 sink）；None 时才现算
+    """
+    if not echo:
+        return
+    if args_bytes is None:
+        try:
+            args_bytes = len(json.dumps(echo, ensure_ascii=False,
+                                        allow_nan=False).encode("utf-8"))
+        except (TypeError, ValueError):
+            return
+    limit = _response_limit()
+    if args_bytes > limit:
+        warnings.append({
+            "code": "LARGE_INPUT_ECHO",
+            "message": "入参回显 %s 超过回包上限 %s：信封的 input / "
+                       "provenance.arguments 会原样带回这份入参（两份），"
+                       "且不计入 max_response_bytes；调用方若按回包上限预估"
+                       "内存请把它算进去，或改用 --args-file 并让能力把大结果写文件"
+                       "（artifacts 契约）"
+                       % (_fmt_bytes(args_bytes), _fmt_bytes(limit)),
+        })
+
+
+def _upper_median(xs):
+    """样本的**上中位**：升序后取 `s[len(s) // 2]`（偶数样本取靠上的那个，
+    **不**取中间两数的平均）；空样本返回 None。
+
+    为什么不用统计学默认的"中间两数平均"：`tools/perf-baseline.json` 与
+    README / PERFORMANCE 里的历史数字都是按上中位实测的，换口径会让基线
+    全部失真。四处中位数（doctor 冷启动、bench 的三个）统一走这一个函数，
+    口径不许再各写各的（改前四处各写一遍 `s[len(s) // 2]`，漂移只是时间问题）。
+    """
+    s = sorted(xs)
+    return s[len(s) // 2] if s else None
 
 
 def _load_perf_baseline():
@@ -1442,6 +1959,30 @@ def _load_perf_baseline():
         return None
     return base
 
+#: MATLAB 保留字（不能当变量名）。**不能**用 Python 的 `isidentifier()` 判：
+#: 它认 `for` / `class` / `end` 这类 MATLAB 保留字，也放过 `_x`（MATLAB 要求
+#: 变量名以**字母**开头），还会放过超长名（MATLAB 静默截到 namelengthmax，
+#: 于是 `--capture-workspace` 读回来的名字和你写的不是同一个）。
+_MATLAB_KEYWORDS = frozenset("""
+break case catch classdef continue else elseif end for function global if
+otherwise parfor persistent return spmd switch try while
+""".split())
+
+#: MATLAB 的 `namelengthmax`（R14 起固定 63）。
+_MATLAB_NAMELENGTHMAX = 63
+
+
+def _is_matlab_identifier(name):
+    """变量名是否是合法 MATLAB 标识符（比 Python 的 isidentifier 严）。"""
+    if not name or len(name) > _MATLAB_NAMELENGTHMAX:
+        return False
+    if name in _MATLAB_KEYWORDS:
+        return False
+    if not name[0].isalpha():          # MATLAB：必须以字母开头（`_x` 不行）
+        return False
+    return all(ch.isalnum() or ch == "_" for ch in name)
+
+
 def _parse_set_values(values):
     """--set name=<json> -> {变量名: 值}"""
     out = {}
@@ -1453,11 +1994,21 @@ def _parse_set_values(values):
                 path="--set")
         name, raw = item.split("=", 1)
         name = name.strip()
-        if not name.isidentifier():
+        if not _is_matlab_identifier(name):
             raise CliError(
                 "USAGE_BAD_ARGUMENT",
-                "--set 的变量名必须是合法 MATLAB 标识符：%s" % name,
-                path="--set")
+                "--set 的变量名不是合法 MATLAB 标识符：%s" % name,
+                path="--set",
+                hint="MATLAB 变量名：以字母开头，只含字母/数字/下划线，"
+                     "最长 %d 字符（namelengthmax），且不能是保留字"
+                     % _MATLAB_NAMELENGTHMAX)
+        if name in out:
+            # 改前是 dict 覆盖 ⇒ `--set x=1 --set x=2` 静默丢掉前一个值。
+            raise CliError(
+                "USAGE_BAD_ARGUMENT",
+                "--set 重复给了变量 %s（后一个会静默覆盖前一个）" % name,
+                path="--set",
+                hint="同名变量只给一次；要覆盖就显式改值，别写两遍")
         try:
             # 与 cmd_run 同口径：拒绝 NaN/Infinity 字面量（P0-5）、
             # 接住解析期 RecursionError（P0-2）。
@@ -1500,14 +2051,17 @@ def _normalize_workspace(items):
     return out
 
 
-def _cmd_exec(ctx, opts):
+def _cmd_exec(ctx, opts, code=None):
     """**通用入口**：在 MATLAB 基础工作区里跑任意代码，可读写工作区变量。
 
     这是"覆盖 MATLAB 全部能力"的关键机制之一：
     不为每个函数加命令，而是给一个**通用入口**。
     """
-    code = opts.get("expr")
+    if code is None:
+        code = opts.get("expr")
     sets = _parse_set_values(opts.get("set"))
+    import shutil  # 冷路径：只有 --expr / --set 真跑起来才用
+    import tempfile
     td = tempfile.mkdtemp(prefix="matlab-cli-exec-")
     try:
         code_file = os.path.join(td, "code.m")
@@ -1527,11 +2081,15 @@ def _cmd_exec(ctx, opts):
         if code_error:
             excs = code_error if isinstance(code_error, list) else [code_error]
             first = excs[0] if excs else {}
+            detail = {"exceptions": excs}
+            frames = _structured_stack(first.get("stack"))
+            if frames:
+                detail["stack_frames"] = frames
             raise CliError(
                 "RUNTIME_ERROR",
                 "MATLAB 报错：%s" % (first.get("message") or "未知错误"),
                 path="--expr",
-                detail={"exceptions": excs})
+                detail=detail)
         ws = _normalize_workspace(out.get("workspace"))
         for d in out.get("diagnostics") or []:
             warnings.append({"code": d.get("code"), "message": d.get("message")})
@@ -1539,10 +2097,15 @@ def _cmd_exec(ctx, opts):
                           "console": out.get("console", ""),
                           "workspace": ws, "artifacts": []}
         _enforce_response_cap(payload_output, "run --expr")
+        # --set 的大值同样会随 `input.set` 回显进信封 ⇒ 超限同样知情
+        _warn_large_input_echo(warnings, sets)
+        echo = {"expr": code, "set": sets}
+        if opts.get("expr_file"):
+            echo["expr_file"] = opts.get("expr_file")
         return ok_envelope(
             type_="exec",
             provider="matlab:%s" % ((ctx.info() or {}).get("version") or "unknown"),
-            input_={"expr": code, "set": sets},
+            input_=echo,
             output=dict(payload_output, workspace_cleared=cleared),
             warnings=warnings,
             provenance=build_provenance(ctx, "matlab-execution", backend.name,
@@ -1603,7 +2166,11 @@ def _check_toolbox_dependencies(ctx, cap):
                     "installed": [b.get("name") for b in boxes]})
 
 
-def _parse_run_args(opts):
+def _parse_run_args(opts, sink=None):
+    """解析并体检 `--args` / `--args-file`。
+
+    :param sink: 可选 dict，透传给 `_validate_args`（记入参字节数，供回显告警复用）
+    """
     raw = opts.get("args")
     args_file = opts.get("args_file")
     if raw is not None and args_file:
@@ -1623,16 +2190,11 @@ def _parse_run_args(opts):
             raise CliError("USAGE_BAD_ARGUMENT",
                            "--args-file 指向的文件不存在：%s" % path,
                            path="--args-file")
-        try:
-            # ⚠️ **utf-8-sig**：Windows PowerShell 5.1 的
-            # `Set-Content -Encoding utf8` 会写 **UTF-8 BOM**，
-            # 用普通 utf-8 读会让 json.loads 报 "Unexpected UTF-8 BOM"。
-            # utf-8-sig 对**无 BOM** 的文件完全等价 ⇒ 两种都能读。
-            with open(path, "r", encoding="utf-8-sig") as f:
-                raw = f.read()
-        except OSError as e:
-            raise CliError("USAGE_BAD_ARGUMENT",
-                           "读不到 --args-file：%s" % e, path="--args-file")
+        # ⚠️ **utf-8-sig**：Windows PowerShell 5.1 的
+        # `Set-Content -Encoding utf8` 会写 **UTF-8 BOM**，
+        # 用普通 utf-8 读会让 json.loads 报 "Unexpected UTF-8 BOM"。
+        # _read_bounded 先判上限再读（改前是整读 ⇒ 超大文件直接吃光内存）。
+        raw = _read_bounded(path, "--args-file")
     if raw is None:
         # 零参能力可直接 run <fn>：省略 --args 等价于显式 {}。
         # 只改局部 raw，不改 opts；--expr 的互斥判定发生在上面，
@@ -1683,9 +2245,37 @@ def _parse_run_args(opts):
     # 体检 + 体积一次完成：嵌套超限（P0-2）/ 非有限值（P0-5）/
     # 超大规模（§9.4）都显式报错。深度判定排在序列化之前，保证超深层
     # 报 INPUT_INVALID_VALUE 而不是体积/序列化错误。
-    _validate_args(args, where="--args")
+    _validate_args(args, where="--args", sink=sink)
 
     return args
+
+
+def _wanted_nargout(cap):
+    """按能力声明的返回值个数决定要取几个输出 -> (nargout, warnings)。
+
+    驱动以前写死 ``out = feval(...)``（永远 nargout=1），于是：
+      · 零输出函数**必然**报 ``MATLAB:TooManyOutputs``（驱动的问题甩锅用户函数）；
+      · 多输出函数的第 2..N 个返回值**静默消失**且 ok=true —— 调用方以为拿全了。
+    现在按 discovery 报告的 ``outputs`` 驱动 nargout。
+
+    保守纪律：**只有签名真的解析成函数**（kind=function/package_function）时
+    ``outputs`` 才可信。脚本 / 方法 / 解析不出来的条目 ``outputs`` 恒为 ``[]``，
+    那表示"未知"而不是"零输出"——把它当成 0 会静默丢掉返回值，所以退回历史
+    行为（取 1 个）。``varargout`` 个数无法静态确定 ⇒ 同样取 1 并**显式告警**，
+    绝不假装拿全了。
+    """
+    outputs = cap.get("outputs")
+    if (not isinstance(outputs, list)
+            or cap.get("kind") not in (discovery.KIND_FUNCTION,
+                                       discovery.KIND_PACKAGE_FUNCTION)):
+        return 1, []
+    if any(o == "varargout" for o in outputs):
+        return 1, [{
+            "code": "VARARGOUT_NARGOUT_ASSUMED",
+            "message": "能力 %s 用 varargout 声明返回值，个数无法静态确定；"
+                       "本次只取第 1 个返回值" % (cap.get("id") or "?"),
+        }]
+    return len(outputs), []
 
 
 def _prepare_run(ctx, fn, args):
@@ -1711,6 +2301,8 @@ def _prepare_run(ctx, fn, args):
     # 不让调用进到 MATLAB 里报一堆看不懂的错。
     _check_toolbox_dependencies(ctx, cap)
     warnings = []
+    nargout, nargout_warnings = _wanted_nargout(cap)
+    warnings.extend(nargout_warnings)
     ordered = {}
     params = list(cap.get("params") or [])
     has_varargin = "varargin" in params
@@ -1726,13 +2318,39 @@ def _prepare_run(ctx, fn, args):
                 path=p,
                 hint="按 `matlab-cli list --json` 里的 params 补齐",
             )
-    extra = sorted(set(args.keys()) - set(params))
-    if extra and not has_varargin:
+    # varargin 的实参是**位置参数**：谁排第几必须由调用方决定。
+    #   ① 修复前 `extra = sorted(...)` 按**字母序**重排 —— 值被悄悄换到别的
+    #      位置上，返回还是 ok=true，调用方无从发现；
+    #   ② 修复前显式传 `varargin` 键会被**静默丢弃**（它既不在 extra 里，
+    #      也不进 ordered）—— 函数一个 vararg 都收不到，同样没有任何提示。
+    # 现在：文档序保留；显式 `varargin: [...]` 展开成 N 个位置参数；两种传法
+    # 混用会报错（顺序有歧义）。
+    extra = [k for k in args if k not in params]
+    explicit = None
+    if has_varargin and "varargin" in args:
+        explicit = args["varargin"]
+        extra = [k for k in extra if k != "varargin"]
+        if not isinstance(explicit, list):
+            raise CliError(
+                "INPUT_INVALID_VALUE",
+                "varargin 必须是 JSON 数组（每个元素是一个位置实参）",
+                path="varargin",
+                hint='传 \"varargin\": [v1, v2, ...]；或把每个实参写成顶层键并按'
+                     "调用顺序排列")
+        if extra:
+            raise CliError(
+                "USAGE_CONFLICTING_ARGUMENTS",
+                "varargin 的两种传法不能混用：%s" % ", ".join(extra),
+                path="varargin",
+                hint='要么整体传 \"varargin\": [...]，要么把每个实参写成顶层键')
+        for i, v in enumerate(explicit, 1):
+            ordered["mc_varargin_%d" % i] = v
+    elif extra and not has_varargin:
         warnings.append({
             "code": "EXTRA_ARGUMENTS_IGNORED",
             "message": "函数 %s 不接受这些参数，已忽略：%s" % (fn, ", ".join(extra)),
         })
-    elif extra and has_varargin:
+    elif extra:
         for k in extra:
             ordered[k] = args[k]
 
@@ -1743,26 +2361,73 @@ def _prepare_run(ctx, fn, args):
     # MATLAB 的包解析会失效（实测"未定义函数 'demo.demo_util'"）。
     run_cwd = (ctx.cwd or cap.get("root")
                or os.path.dirname(cap.get("file") or ctx.cap_dir))
-    return cap, ordered, warnings, run_cwd
+    return cap, ordered, warnings, run_cwd, nargout
 
 
 def _finish_run(ctx, fn, args, cap, ordered, warnings, exec_warnings, out,
                  backend, mode, cleared, started, duration_ms, cwd_override=None,
-                 batch_transport=None):
+                 batch_transport=None, args_bytes=None, nargout=None):
+    """封装一次 run 的信封。
+
+    :param args_bytes: 入参字节数（`_validate_args` 已算好，经 sink 传进来）；
+        只用于 `LARGE_INPUT_ECHO` 告警，避免为量回显再序列化一遍入参。
+    :param nargout: 本次请求要取的返回值个数；驱动必须**回显同一个值**，
+        否则说明常驻会话里的驱动还是旧版（只会给第 1 个返回值）——
+        显式报错，绝不把"只拿到一部分"当成成功交出去。
+    """
     warnings.extend(exec_warnings)
 
     if not out.get("ok"):
         _raise_runtime(out, fn)
-    value = out.get("value")
-    artifacts, art_warnings = collect_artifacts(value, ctx, cap, cwd=cwd_override)
+    want = 1 if nargout is None else int(nargout)
+    got = out.get("nargout")
+    if want != 1 and got != want:
+        # 能力函数**已经跑过一遍**（含副作用）才轮到这条判定 ⇒ 结果不确定，
+        # 必须如实标注，否则调用方按"后端不可用"直接重试就会重复副作用。
+        raise _annotate_uncertain(CliError(
+            "BACKEND_UNAVAILABLE",
+            "本次请求 %d 个返回值，但驱动只回显 %s：常驻会话里的驱动是旧版，"
+            "只会返回第 1 个返回值" % (want, "无（旧驱动）" if got is None else got),
+            path=fn,
+            hint="跑 `matlab-cli session restart --detached` 重建常驻会话后重试；"
+                 "或用 `--backend batch` 走一次性 -batch",
+            detail={"requested_nargout": want, "reported_nargout": got}))
+    value = None if want == 0 else out.get("value")
+    # 多返回值时**每个**返回值都可能是产物载体：只扫第 1 个 ⇒ 第 2..N 个里声明
+    # 的 artifacts 静默消失（与 §1.5「绝不静默丢返回值」同一个坑）。同 role+path
+    # 只留一份，合并后仍按 (role, path) 排序，判定用的 role+sha256 集不变。
+    if want <= 1:
+        sources = [value]
+    else:
+        raw_values = out.get("values")
+        sources = list(raw_values) if isinstance(raw_values, list) else [value]
+    artifacts, art_warnings = [], []
+    seen_artifacts = set()
+    for src in sources:
+        found, warns = collect_artifacts(src, ctx, cap, cwd=cwd_override)
+        art_warnings.extend(warns)
+        for art in found:
+            key = (art["role"], art["path"])
+            if key in seen_artifacts:
+                continue
+            seen_artifacts.add(key)
+            artifacts.append(art)
+    artifacts.sort(key=lambda a: (a["role"], a["path"]))
     warnings.extend(art_warnings)
     for d in out.get("diagnostics") or []:
         warnings.append({"code": d.get("code"), "message": d.get("message")})
 
     payload_output = {"value": value, "console": out.get("console", ""),
                       "artifacts": artifacts,
-                      "workspace": _normalize_workspace(out.get("workspace"))}
+                      "workspace": _normalize_workspace(out.get("workspace")),
+                      "nargout": want}
+    if want != 1:
+        # 只有 nargout != 1 才带 values：nargout=1 时它与 value 完全重复，
+        # 带上去会把大回包的体积白白翻一倍。
+        payload_output["values"] = out.get("values")
     _enforce_response_cap(payload_output, "run %s" % fn)
+    # 回显的入参（input / provenance.arguments）不计入回包上限，但超限要知情
+    _warn_large_input_echo(warnings, args, args_bytes)
 
     payload = ok_envelope(
         type_=fn,
@@ -1824,7 +2489,8 @@ def _batch_failure_envelope(err, input_, started, duration_ms):
 
 
 def _check_batch_conflicts(opts):
-    keys = [key for key in ("batch", "batch_file", "expr", "args", "args_file")
+    keys = [key for key in ("batch", "batch_file", "expr", "expr_file",
+                            "args", "args_file")
             if opts.get(key) is not None]
     if len(keys) > 1:
         labels = ["--" + key.replace("_", "-") for key in keys]
@@ -1846,18 +2512,9 @@ def _load_batch(opts):
             raise CliError("USAGE_BAD_ARGUMENT",
                            "--batch-file 指向的文件不存在：%s" % path,
                            path="--batch-file")
-        try:
-            with open(path, "r", encoding="utf-8-sig") as f:
-                raw = f.read()
-        except OSError as e:
-            raise CliError("USAGE_BAD_ARGUMENT",
-                           "读不到 --batch-file：%s" % e,
-                           path="--batch-file")
-        except UnicodeDecodeError as e:
-            raise CliError("INPUT_INVALID_JSON",
-                           "--batch-file 不是合法 UTF-8：%s" % e,
-                           path="--batch-file",
-                           hint="把批量 JSON 文件保存为 UTF-8（可带 BOM）后重试")
+        # _read_bounded 先判上限再读（改前是整读 ⇒ 超大文件直接吃光内存）；
+        # 非 UTF-8 也在这里判成 INPUT_INVALID_JSON（改前只有 --batch-file 判）。
+        raw = _read_bounded(path, "--batch-file")
     if not isinstance(raw, str):
         raise CliError("USAGE_BAD_ARGUMENT", "%s 必须是 JSON 文本" % source,
                        path=source)
@@ -1887,6 +2544,13 @@ def _load_batch(opts):
             "INPUT_SCHEMA_VIOLATION", "%s 的顶层必须是 JSON 数组" % source,
             path=source,
             hint="使用 [{\"name\": \"fn\", \"args\": {...}}, ...]；每项是一个调用")
+    if not items:
+        # 空数组改前当成功返回（results=[]、ok=true）⇒ 调用方会以为"跑完了"。
+        # 一次调用都没有不是成功，是没有可执行的东西。
+        raise CliError(
+            "INPUT_EMPTY", "%s 是空数组：一项调用都没有" % source,
+            path=source,
+            hint="至少给一项；空数组不会被当成“什么都不做”的成功")
     return items
 
 
@@ -1917,7 +2581,8 @@ def _prepare_batch_item(ctx, item, index, default_fn, opts):
         raise CliError("INPUT_NOT_OBJECT",
                        "%s.args 必须是 JSON 对象" % where,
                        path=where + ".args")
-    _validate_args(args, where=where + ".args")
+    sink = {}
+    _validate_args(args, where=where + ".args", sink=sink)
     cwd_override = item.get("cwd")
     if cwd_override is not None and (not isinstance(cwd_override, str)
                                      or not cwd_override.strip()):
@@ -1934,12 +2599,14 @@ def _prepare_batch_item(ctx, item, index, default_fn, opts):
         raise CliError("USAGE_BAD_ARGUMENT",
                        "%s.keep_workspace 必须是布尔值" % where,
                        path=where + ".keep_workspace")
-    cap, ordered, warnings, run_cwd = _prepare_run(ctx, fn, args)
+    cap, ordered, warnings, run_cwd, nargout = _prepare_run(ctx, fn, args)
     return {
         "fn": fn, "args": args, "cap": cap, "ordered": ordered,
         "warnings": warnings, "cwd": cwd_override or run_cwd,
         "cwd_override": cwd_override, "capture": capture,
         "keep_workspace": keep_workspace,
+        "args_bytes": sink.get("bytes"),
+        "nargout": nargout,
     }
 
 
@@ -1949,13 +2616,14 @@ def _run_batch_sequential(ctx, prep):
     out, backend, mode, exec_warnings, cleared, *_rest = _execute(
         ctx, "run", prep["fn"], prep["ordered"], cwd=prep["cwd"],
         capture=prep["capture"], keep_workspace=prep["keep_workspace"],
-        cap_dir=prep["cap"].get("root"))
+        cap_dir=prep["cap"].get("root"), nargout=prep.get("nargout"))
     duration_ms = round((time.perf_counter() - t0) * 1000, 2)
     return _finish_run(
         ctx, prep["fn"], prep["args"], prep["cap"], prep["ordered"],
         prep["warnings"], exec_warnings, out, backend, mode, cleared, started,
         duration_ms, cwd_override=prep["cwd_override"],
-        batch_transport="sequential")
+        batch_transport="sequential", args_bytes=prep.get("args_bytes"),
+        nargout=prep.get("nargout"))
 
 
 def _run_batch_daemon_result(ctx, prep, record, backend):
@@ -1972,7 +2640,8 @@ def _run_batch_daemon_result(ctx, prep, record, backend):
         prep["warnings"], [], record.get("result") or {}, backend, MODE_ATTACHED,
         record.get("workspace_cleared"), record.get("started_at"),
         record.get("duration_ms"), cwd_override=prep["cwd_override"],
-        batch_transport="daemon-batch")
+        batch_transport="daemon-batch", args_bytes=prep.get("args_bytes"),
+        nargout=prep.get("nargout"))
 
 
 def cmd_run_batch(ctx, positionals, opts):
@@ -2028,6 +2697,7 @@ def cmd_run_batch(ctx, positionals, opts):
                     "keep_workspace": prep["keep_workspace"],
                     "cap_dir": prep["cap"].get("root"),
                     "timeout": ctx.timeout,
+                    "nargout": prep.get("nargout"),
                 } for _index, prep in prepared]
                 try:
                     candidate = execute_batch(calls)
@@ -2036,7 +2706,8 @@ def cmd_run_batch(ctx, positionals, opts):
                             "BACKEND_UNAVAILABLE",
                             "daemon batch 响应条数不符（期望 %d，实际 %s）"
                             % (len(calls), len(candidate) if isinstance(candidate, list) else "非数组"),
-                            hint="已降级为 sequential；可跑 matlab-cli doctor 检查请求服务端")
+                            hint="响应不完整 ⇒ 执行结果不确定，不自动重放；"
+                                 "跑 matlab-cli doctor 检查请求服务端")
                     records = candidate
                     batch_transport = "daemon-batch"
                     _touch_used_session(backend)
@@ -2123,7 +2794,13 @@ def cmd_run_batch(ctx, positionals, opts):
     if provenance.get("mode") is None:
         provenance.pop("mode", None)
     provenance["batch_transport"] = batch_transport
-    first_error = next((r.get("error") for r in results if r.get("error")), None)
+    # §2.2：顶层退出码是 error.code 的函数，而 dispatch 对 batch 取**各项退出码
+    # 的 max** ⇒ 顶层 error 必须取"那个 max 项"的错误。改前取第一个失败项，
+    # 于是"退 3（缺参）但 error 是退 1 的 RUNTIME_ERROR"这种自相矛盾被锁成了
+    # 期望行为；各项自己的 error 仍在 output.results[] 里，一个都不丢。
+    worst = max((r for r in results if r.get("error")),
+                key=lambda r: int(r.get("exit_code") or 0), default=None)
+    first_error = worst.get("error") if worst else None
     payload = ok_envelope(
         type_="batch", provider=provenance.get("provider") or "matlab-cli",
         input_={"batch": items},
@@ -2135,10 +2812,47 @@ def cmd_run_batch(ctx, positionals, opts):
     return payload
 
 
+def _resolve_expr(opts):
+    """把 `--expr` / `--expr-file` 解析成一段 MATLAB 代码（None = 不是表达式模式）。
+
+    长代码走文件：Windows 命令行只有 32K，命令行上直接贴代码很容易被截断。
+    两个通道同时给 = 互斥冲突（绝不静默选一个）。
+    """
+    code = opts.get("expr")
+    expr_file = opts.get("expr_file")
+    if code is not None and expr_file:
+        raise CliError(
+            "USAGE_CONFLICTING_ARGUMENTS",
+            "--expr 与 --expr-file 同时指定（二者都是代码通道，只能选一个）",
+            path="--expr",
+            hint="短代码用 --expr '<code>'；长代码用 --expr-file <path>")
+    if not expr_file:
+        return code
+    path = os.path.abspath(expr_file)
+    if not os.path.isfile(path):
+        raise CliError("USAGE_BAD_ARGUMENT",
+                       "--expr-file 指向的文件不存在：%s" % path,
+                       path="--expr-file")
+    try:
+        code = _read_bounded(path, "--expr-file")
+    except CliError as e:
+        if e.code != "INPUT_INVALID_JSON":
+            raise
+        raise CliError("INPUT_INVALID_VALUE",
+                       "--expr-file 不是合法 UTF-8：%s" % path,
+                       path="--expr-file",
+                       hint="把代码文件保存为 UTF-8（可带 BOM）后重试")
+    if not code.strip():
+        raise CliError("USAGE_BAD_ARGUMENT",
+                       "--expr-file 是空文件：%s" % path, path="--expr-file")
+    return code
+
+
 def cmd_run(ctx, positionals, opts):
     if opts.get("batch") is not None or opts.get("batch_file") is not None:
         return cmd_run_batch(ctx, positionals, opts)
-    if opts.get("expr"):
+    code = _resolve_expr(opts)
+    if code:
         # --expr 与函数名 / --args / --args-file 互斥（P1-4：
         # USAGE_CONFLICTING_ARGUMENTS 与 USAGE_UNEXPECTED_ARGUMENT 的触发点）。
         # 改前这些组合被**静默忽略**——表达式赢了，调用方传的别的什么都没发生。
@@ -2154,22 +2868,24 @@ def cmd_run(ctx, positionals, opts):
                 path="--expr",
                 hint="表达式模式用 --set name=<json> 传工作区变量；"
                      "要按函数签名传参请去掉 --expr")
-        return _cmd_exec(ctx, opts)
+        return _cmd_exec(ctx, opts, code)
     if not positionals:
         raise CliError("USAGE_MISSING_ARGUMENT", "用法：run <fn> --args '<json>'")
     fn = positionals[0]
-    args = _parse_run_args(opts)
-    cap, ordered, warnings, run_cwd = _prepare_run(ctx, fn, args)
+    sink = {}
+    args = _parse_run_args(opts, sink)
+    cap, ordered, warnings, run_cwd, nargout = _prepare_run(ctx, fn, args)
     started = now_iso()
     t0 = time.perf_counter()
     out, backend, mode, exec_warnings, cleared, *_rest = _execute(
         ctx, "run", fn, ordered, cwd=run_cwd,
         capture=bool(opts.get("capture_workspace")),
         keep_workspace=bool(opts.get("keep_workspace")),
-        cap_dir=cap.get("root"))
+        cap_dir=cap.get("root"), nargout=nargout)
     duration_ms = round((time.perf_counter() - t0) * 1000, 2)
     return _finish_run(ctx, fn, args, cap, ordered, warnings, exec_warnings,
-                       out, backend, mode, cleared, started, duration_ms)
+                       out, backend, mode, cleared, started, duration_ms,
+                       args_bytes=sink.get("bytes"), nargout=nargout)
 
 
 
@@ -2249,13 +2965,18 @@ def _collect_resources(sessions, ctx):
     return out
 
 
-def _perf_verdict(ctx, mode, resources, baseline=None, live_attach_ms=None):
+def _perf_verdict(ctx, mode, resources, baseline=None, live_attach_ms=None,
+                  live_cold_ms=None):
     # 性能体检结论：当前处于哪条路径、大概多快、该怎么更快。
     # P2-2：性能数字**不写死**。取值优先级：
-    #   ① 本次 doctor 的现场测量（live_attach_ms，attached 模式才有）；
+    #   ① 本次 doctor 的现场测量（live_attach_ms / live_cold_ms）；
     #   ② tools/perf-baseline.json 的中位数（schema 2.0），并**标注来源
     #      与测量日期**（source / measured_at）；
     #   ③ 都没有 ⇒ 显式写"无基线数据"——绝不拿历史写死数字冒充实测。
+    #
+    # 冷路径上**现场测量优先于基线**：one-shot-batch 模式下 doctor 刚刚真的
+    # 冷起了一次 MATLAB（cold_samples），却仍报基线里的陈旧中位数 ⇒ 同一份
+    # 报告里两个数字互相矛盾（实测 37.09 s vs 基线 15.82 s，低估 2.3×）。
     sess = resources.get("session") or {}
     rss = sess.get("rss_mb")
     idle = sess.get("idle_remaining_sec")
@@ -2273,6 +2994,9 @@ def _perf_verdict(ctx, mode, resources, baseline=None, live_attach_ms=None):
     if live_attach_ms is not None:
         source = ((source + "；") if source else "") + (
             "本次 doctor 现场测量：附着 %.1f ms" % live_attach_ms)
+    if live_cold_ms is not None:
+        source = ((source + "；") if source else "") + (
+            "本次 doctor 现场测量：冷启动 %.3f s" % (live_cold_ms / 1000.0))
 
     def _ms_text(ms):
         if ms is None:
@@ -2280,16 +3004,25 @@ def _perf_verdict(ctx, mode, resources, baseline=None, live_attach_ms=None):
                     "--write-baseline 生成）")
         return "%.2f s（基线中位 %s ms）" % (ms / 1000.0, ms)
 
+    def _cold_text():
+        if live_cold_ms is None:
+            return _ms_text(cold_ms)
+        live = "%.2f s（**本次 doctor 现场测量**）" % (live_cold_ms / 1000.0)
+        if cold_ms is None:
+            return live
+        return "%s；基线中位 %.2f s（measured_at=%s，仅供对照）" % (
+            live, cold_ms / 1000.0, measured_at)
+
     if mode == "attached":
         summary = ("当前附着在常驻会话上：单次调用%s；"
                    "会话常驻内存 %s MB，空闲 %s s 后自动回收"
                    % (_ms_text(fast_ms), rss, round(idle or 0)))
         advice = "已经是最快路径；批量任务建议合并成一次调用。"
     elif mode == "degraded-batch":
-        summary = "会话不可用，已降级到 batch：单次调用%s" % _ms_text(cold_ms)
+        summary = "会话不可用，已降级到 batch：单次调用%s" % _cold_text()
         advice = "跑 `matlab-cli session start --detached` 建常驻会话，或检查许可。"
     else:
-        summary = "一次性 batch：单次调用%s" % _ms_text(cold_ms)
+        summary = "一次性 batch：单次调用%s" % _cold_text()
         advice = ("先跑 `matlab-cli session start --detached` 建常驻会话"
                   "（一次性成本），之后每次 %s；"
                   "用完即回收可加 `--exit-after-call`" % _ms_text(fast_ms))
@@ -2306,6 +3039,7 @@ def _perf_verdict(ctx, mode, resources, baseline=None, live_attach_ms=None):
         "source": source,
         "measured_at": measured_at,
         "live_attach_ms": live_attach_ms,
+        "live_cold_ms": live_cold_ms,
         "cli_peak_rss_mb": (resources.get("cli") or {}).get("peak_rss_mb"),
     }
 
@@ -2343,9 +3077,12 @@ def cmd_doctor(ctx, positionals, opts):
     import sys as _sys
     checks.append({"name": "python", "ok": True,
                    "detail": "%s (%s)" % (_sys.version.split()[0], _sys.executable)})
+    acp = system_acp()
     checks.append({"name": "windows-acp", "ok": True,
-                   "detail": "ACP=%s（MATLAB 控制台输出按此代码页编码；"
-                             "本 CLI 的数据通道走 UTF-8 文件）" % system_acp()})
+                   "detail": ("ACP=%s（MATLAB 控制台输出按此代码页编码；"
+                              "本 CLI 的数据通道走 UTF-8 文件）" % acp)
+                   if acp is not None else
+                   "非 Windows：没有 ACP 概念；本 CLI 的数据通道走 UTF-8 文件"})
     engine_ok = _engine_importable()
     checks.append({"name": "engine-backend", "ok": engine_ok,
                    "detail": "matlabengine 可导入" if engine_ok
@@ -2404,13 +3141,13 @@ def cmd_doctor(ctx, positionals, opts):
         cold_samples.append(round(time.perf_counter() - t0, 3))
     ctx._info = info
     ctx.mode = mode
+    cold_median = None
     if cold_samples:
-        ordered = sorted(cold_samples)
-        cold = ordered[len(ordered) // 2]
+        cold_median = _upper_median(cold_samples)
         checks.append({
             "name": "matlab-cold-start", "ok": True,
             "detail": "matlab -batch 冷启动中位 %.3f s（样本 %s）"
-                      % (cold, cold_samples),
+                      % (cold_median, cold_samples),
         })
     else:
         checks.append({
@@ -2460,7 +3197,9 @@ def cmd_doctor(ctx, positionals, opts):
     # ---- 性能体检结论（给"我现在该不该起会话"的直接答案）----
     perf = _perf_verdict(ctx, mode, resources, baseline=_baseline,
                          live_attach_ms=(round(attach_sec * 1000, 2)
-                                         if attach_sec else None))
+                                         if attach_sec else None),
+                         live_cold_ms=(round(cold_median * 1000, 2)
+                                       if cold_median is not None else None))
     checks.append({
         "name": "performance",
         "ok": True,
@@ -2523,13 +3262,28 @@ def cmd_doctor(ctx, positionals, opts):
                 d["probe"] = probe
             if d["domain"] == "gpu":
                 d["probe"] = {"gpu_present": False}
+    failed_checks = [c["name"] for c in checks if not c.get("ok")]
+    # 体检有 FAIL 项也**照常回完整报告**（诊断信息不能因为有病灶就不给），
+    # 但必须给机器可读的总结论：调用方不该去遍历 checks[] 匹配名字。
+    # `--strict` 才把 FAIL 升级成可判定的失败（退 4），给"体检不过就别往下跑"
+    # 的编排层一个不用自己解析的信号。
+    if failed_checks and opts.get("strict"):
+        raise CliError(
+            "BACKEND_UNAVAILABLE",
+            "doctor 体检未通过（--strict）：%s" % "、".join(failed_checks),
+            detail={"failed_checks": failed_checks,
+                    "checks": checks},
+            hint="先修掉失败项；不加 --strict 时 doctor 仍返回全部检查结果")
     return ok_envelope(
         type_="doctor",
         provider="matlab-cli",
-        input_={"repeat": repeat, "surface": bool(opts.get("surface"))},
+        input_={"repeat": repeat, "surface": bool(opts.get("surface")),
+                "strict": bool(opts.get("strict"))},
         output={"checks": checks, "matlab": info, "mode": mode,
                 "sessions": sessions, "attach_sec": attach_sec,
                 "cold_samples": cold_samples,
+                "healthy": not failed_checks,
+                "failed_checks": failed_checks,
                 "resources": resources,
                 "performance": perf,
                 "surface": surface,
@@ -2596,7 +3350,13 @@ def cmd_session(ctx, positionals, opts):
         return _session_stop(ctx, opts)
     if sub == "restart":
         # 重启 = 停掉再起一个（改了 .m 之后最省事的做法：
-        # 不用手动清 MATLAB 的函数缓存）
+        # 不用手动清 MATLAB 的函数缓存）。
+        #
+        # **一律后台起**（除非显式 --hold）：restart 是一次性命令，必须返回。
+        # 以前它原样透传 opts ⇒ 不带 --detached 时落到前台持有循环里
+        # **永久阻塞**，而 README FAQ 推荐的正是裸 `session restart`。
+        if not opts.get("hold"):
+            opts = dict(opts, detached=True)
         stop_payload, _code = dispatch("session", ["stop"], opts)
         start_payload, _code2 = dispatch("session", ["start"], opts)
         merged = dict(stop_payload)
@@ -2604,12 +3364,22 @@ def cmd_session(ctx, positionals, opts):
             "stopped": stop_payload.get("output"),
             "started": start_payload.get("output"),
         }
-        merged["ok"] = bool(stop_payload.get("ok")) and bool(start_payload.get("ok"))
+        merged["warnings"] = list(stop_payload.get("warnings") or []) + list(
+            start_payload.get("warnings") or [])
+        ok = bool(stop_payload.get("ok")) and bool(start_payload.get("ok"))
+        merged["ok"] = ok
+        # 契约 §1：ok=false ⇒ error 非空。以前 merged 继承 stop 信封的 error
+        # ⇒ "stop 成功、start 失败"时 ok=false 却 error=null，且 dispatch 对它退 0。
+        failed = (stop_payload if not stop_payload.get("ok") else start_payload)
+        merged["error"] = None if ok else (failed.get("error") or {
+            "code": "INTERNAL_ERROR",
+            "message": "session restart 失败，但失败一侧未给出 error",
+            "path": None, "hint": "加 --debug 重跑", "detail": None})
         return merged
     if sub == "start":
         return _session_start(ctx, opts)
     raise CliError("USAGE_BAD_ARGUMENT",
-                   "session 子命令：list|start|stop|status|gc")
+                   "session 子命令：list|start|stop|restart|status|gc")
 
 
 def _session_start(ctx, opts):
@@ -2634,7 +3404,20 @@ def _session_start(ctx, opts):
 
 def _session_start_hold(ctx, opts, idle_timeout):
     """前台持有：起一个 MATLAB 并 shareEngine，然后常驻阻塞。"""
-    import matlab.engine as engmod
+    try:
+        import matlab.engine as engmod
+    except Exception as e:
+        # 缺依赖不是"内部错误"：以前 ImportError 冒到 dispatch 的兜底分支
+        # ⇒ INTERNAL_ERROR（退 5）+ hint「加 --debug 重跑看堆栈」，而真正的
+        # 修法是装包。退 4（后端不可用）+ 可复制的 pip 命令。
+        raise CliError(
+            "BACKEND_UNAVAILABLE",
+            "matlabengine 未安装或不可导入：%s" % e,
+            hint="pip install matlabengine"
+                 "（需要本机已装 MATLAB 并有许可；包版本须与 MATLAB 发行版匹配，"
+                 "如 R2023b 对应 matlabengine==23.2.*）",
+            retry_safe=True,
+        )
     # ServiceHost 归属基线：MATLAB 启动前**已存在**的日志文件——
     # 之后新建的才是本会话引发的，回收时只清自己的（ServiceHost 项①）。
     try:
@@ -2650,8 +3433,20 @@ def _session_start_hold(ctx, opts, idle_timeout):
             "无法把当前 MATLAB 变成共享会话：%s" % e,
             hint="确认 matlabengine 与 MATLAB 版本匹配",
         )
+    # 先拿自己的 pid，再按**官方命名** MATLAB_<pid> 在共享清单里精确认领自己
+    # 刚起的这一个。以前直接取 find_matlab() 的最后一个：两个进程并发起会话时
+    # 可能认领到别人刚起的那个，于是把 pid / 端点 / holder 登记到错的会话名下。
+    matlab_pid = None
+    try:
+        matlab_pid = int(eng.feval("feature", "getpid", nargout=1))
+    except Exception:
+        pass
     names = list(engmod.find_matlab())
-    name = names[-1] if names else None
+    name = None
+    if matlab_pid is not None and ("MATLAB_%d" % matlab_pid) in names:
+        name = "MATLAB_%d" % matlab_pid
+    elif names:
+        name = names[-1]          # 拿不到 pid 时的旧兜底（官方命名不可用时）
     # **一次**把驱动目录与能力目录加进路径：附着方就不必每次 attach 都 addpath
     # （每次 attach 省 2 次 feval 往返 ⇒ 附着路径更快）
     for p in (DEFAULT_DRIVER_DIR, ctx.cap_dir):
@@ -2660,11 +3455,6 @@ def _session_start_hold(ctx, opts, idle_timeout):
                 eng.addpath(p)
             except Exception:
                 pass
-    matlab_pid = None
-    try:
-        matlab_pid = int(eng.feval("feature", "getpid", nargout=1))
-    except Exception:
-        pass
     server = None
     if name:
         # "用完即回收"（--exit-after-call）：spawn_holder 把这个开关写进 holder
@@ -2836,15 +3626,29 @@ def _entry_of(name):
 
 def _session_start_detached(ctx, opts, idle_timeout):
     """后台持有：拉起一个脱离终端的 holder 进程持有共享会话，然后立刻返回。"""
-    before = set(i.get("session") for i in session_mod.list_registered())
-    # 拉起 holder 的逻辑统一在 session.py（自动会话与手动启动共用同一份）
-    proc = session_mod.spawn_holder(
-        opts.get("alias") or "default", idle_timeout,
-        exit_after_call=bool(opts.get("exit_after_call")))
-    entry = session_mod.wait_for_new_session(before, proc, timeout_sec=180)
-    entry["holder_pid"] = proc.pid
-    entry["detached"] = True
-    session_mod.upsert_entry(entry)
+    max_sessions = opts.get("max_sessions")
+    if max_sessions is None:
+        max_sessions = session_mod.DEFAULT_MAX_SESSIONS
+    # 与 `ensure_session` 同一把启动锁 + 锁内双检：改前这里既不持锁也不复核
+    # 上限，两个并发 `session start --detached` 都能先在锁外通过上限检查，
+    # 于是各自拉起一个 holder（超出单用户许可上限），而且两边的 `before`
+    # 快照都过期 ⇒ `wait_for_new_session` 可能把**对方的**会话认领成自己的，
+    # 剩下那个 holder 变成无登记的孤儿，继续占着许可。
+    lock = session_mod.SessionLock("__session_start__", timeout_sec=180)
+    lock.acquire()
+    try:
+        session_mod.check_session_limit(max_sessions)
+        before = set(i.get("session") for i in session_mod.list_registered())
+        # 拉起 holder 的逻辑统一在 session.py（自动会话与手动启动共用同一份）
+        proc = session_mod.spawn_holder(
+            opts.get("alias") or "default", idle_timeout,
+            exit_after_call=bool(opts.get("exit_after_call")))
+        entry = session_mod.wait_for_new_session(before, proc, timeout_sec=180)
+        entry["holder_pid"] = proc.pid
+        entry["detached"] = True
+        session_mod.upsert_entry(entry)
+    finally:
+        lock.release()
     if opts.get("stop_servicehost"):
         try:
             session_mod.set_stop_servicehost(entry["session"], True)
@@ -2863,11 +3667,6 @@ def _session_start_detached(ctx, opts, idle_timeout):
         provenance={"kind": "session-state", "provider": "matlab-cli",
                     "evidence": [], "residual": None},
     )
-
-
-def sys_executable():
-    import sys
-    return sys.executable
 
 
 def _session_stop(ctx, opts):
@@ -2889,13 +3688,33 @@ def _session_stop(ctx, opts):
                 hint="先跑 `matlab-cli session list` 看会话名与别名")
         name = entry.get("session")
     else:
-        names = _shared_sessions()
-        name = names[-1] if names else None
-        if not name:
-            raise CliError("SESSION_UNAVAILABLE", "没有可停止的共享会话",
-                           hint="先跑 `matlab-cli session list`")
-    entry = _entry_of(name)
+        # 不点名 ⇒ **只在登记表里挑**，绝不碰未登记的共享会话。
+        # 旧实现取 find_matlab() 的最后一个：那是**全机**所有 shareEngine 过的
+        # MATLAB，可能正是用户自己 Desktop 里开着、还有未保存工作的那一个——
+        # 与 session.py 的纪律（"登记表只记录我们自己启动的会话，绝不碰用户
+        # 自己开的 MATLAB Desktop"）相悖。多个登记项时取**最近使用**的那个。
+        registered = session_mod.list_registered()
+        if not registered:
+            foreign = _shared_sessions()
+            raise CliError(
+                "SESSION_UNAVAILABLE",
+                "没有可停止的共享会话" + (
+                    "（机器上的 %d 个共享会话都不是本 CLI 起的，不碰）"
+                    % len(foreign) if foreign else ""),
+                hint=("本 CLI 只停自己登记的会话；别人的 MATLAB 请在它里面自行退出。"
+                      "先跑 `matlab-cli session list` 看登记表" if foreign
+                      else "先跑 `matlab-cli session start --detached` 起一个，"
+                           "或 `matlab-cli session list` 看登记表"),
+                detail={"registered": [], "shared_not_ours": foreign})
+        entry = max(registered,
+                    key=lambda it: float(it.get("last_used_at") or 0))
+        name = entry.get("session")
+    # 重新读一次登记项（拿到最新 holder_pid / 归属基线）；读不到就沿用上面
+    # 已解析出的那一条 —— 改前这里连写两行，第二行把第一行的兜底覆盖掉了，
+    # 于是登记表刚被别处改动时 entry 直接变 None（兜底形同虚设）。
+    entry = _entry_of(name) or entry
     killed = []
+    survivors = []
     try:
         import matlab.engine as engmod
         eng = engmod.connect_matlab(name)
@@ -2908,13 +3727,29 @@ def _session_stop(ctx, opts):
     mp = (entry or {}).get("matlab_pid") or _pid_from_session_name(name)
     if mp and session_mod.pid_alive(mp):
         if not session_mod.wait_gone(mp, timeout=15.0):
-            session_mod.kill_pid(mp)
-            killed.append(mp)
+            # 杀之前核对镜像名：pid 可能已被系统回收给别的程序
+            if session_mod.kill_pid(mp, expect_image="matlab"):
+                killed.append(mp)
+            else:
+                survivors.append(mp)
     if entry:
         hp = entry.get("holder_pid")
         if hp and session_mod.pid_alive(hp):
-            session_mod.kill_pid(hp)
-            killed.append(hp)
+            if session_mod.kill_pid(hp, expect_image=("python", "matlab")):
+                killed.append(hp)
+            else:
+                survivors.append(hp)
+    warnings = []
+    if survivors:
+        # 杀不掉却照常注销 ⇒ MATLAB/holder 还在跑、还占着单用户许可，而
+        # `session list` 再也看不见它、check_session_limit 也不再计数。
+        # 登记项**保留**，让人能重试。
+        warnings.append({
+            "code": "SESSION_KILL_FAILED",
+            "message": "以下进程没能杀掉（镜像名不符 / 权限不足 / taskkill 失败）：%s；"
+                       "登记项已保留，可重试 `matlab-cli session stop %s`"
+                       % (", ".join(str(p) for p in survivors), name),
+        })
     # ---- 会话收尾：ServiceHost 治理（项①②）----
     # holder 被 kill 时它的 finally 不会跑 ⇒ 停止方负责收尾。
     teardown = {"stop_servicehost": bool(opts.get("stop_servicehost"))}
@@ -2930,12 +3765,14 @@ def _session_stop(ctx, opts):
     if (opts.get("stop_servicehost")
             or (entry or {}).get("stop_servicehost")):
         teardown["servicehost_stop"] = session_mod.stop_service_host()
-    if entry:
+    if entry and not survivors:
         session_mod.unregister(name)
     return ok_envelope(type_="session", provider="matlab-cli",
                        input_={"action": "stop", "session": name},
                        output={"session": name, "killed_pids": killed,
+                               "surviving_pids": survivors,
                                "teardown": teardown},
+                       warnings=warnings,
                        provenance={"kind": "session-state", "provider": "matlab-cli",
                                    "evidence": [], "residual": None})
 
@@ -2970,7 +3807,7 @@ def cmd_bench(ctx, positionals, opts):
             samples.append(round((time.perf_counter() - a) * 1000, 3))
         results["engine_warm_samples"] = samples
         s = sorted(samples)
-        results["engine_warm_median_ms"] = s[len(s) // 2]
+        results["engine_warm_median_ms"] = _upper_median(samples)
         results["engine_warm_min_ms"] = s[0]
         results["engine_warm_max_ms"] = s[-1]
         proto = []
@@ -2980,16 +3817,14 @@ def cmd_bench(ctx, positionals, opts):
             proto.append(round((time.perf_counter() - a) * 1000, 3))
         results["protocol_warm_samples"] = proto
         sp = sorted(proto)
-        results["protocol_warm_median_ms"] = sp[len(sp) // 2]
+        results["protocol_warm_median_ms"] = _upper_median(proto)
         results["protocol_warm_min_ms"] = sp[0]
         results["protocol_warm_max_ms"] = sp[-1]
 
-    def med(xs):
-        s = sorted(xs)
-        return s[len(s) // 2] if s else None
-
-    results["batch_cold_start_median_sec"] = med(results["batch_cold_start_sec"])
-    results["engine_cold_start_median_sec"] = med(results["engine_cold_start_sec"])
+    results["batch_cold_start_median_sec"] = _upper_median(
+        results["batch_cold_start_sec"])
+    results["engine_cold_start_median_sec"] = _upper_median(
+        results["engine_cold_start_sec"])
     results["speedup_x"] = (round(results["batch_cold_start_median_sec"]
                                    / results["engine_warm_median_ms"] * 1000, 1)
                              if results["batch_cold_start_median_sec"]
@@ -3009,14 +3844,354 @@ def cmd_bench(ctx, positionals, opts):
     )
 
 
+# ---------------------------------------------------------------- 结果落盘出口
+
+#: `--out-format` 的取值域
+OUT_FORMATS = ("envelope", "output", "value")
+
+
+def _validate_out_sink(opts):
+    """在**执行之前**校验落盘出口；返回要用的格式（None = 本次不落盘）。"""
+    out_file = opts.get("out_file")
+    fmt = opts.get("out_format")
+    if not out_file:
+        if fmt:
+            raise CliError(
+                "USAGE_BAD_ARGUMENT", "--out-format 需要配合 --out-file 使用",
+                path="--out-format")
+        return None
+    if fmt in (None, ""):
+        return "envelope"
+    if fmt not in OUT_FORMATS:
+        raise CliError(
+            "USAGE_BAD_ARGUMENT",
+            "--out-format 取值：%s" % "|".join(OUT_FORMATS),
+            path="--out-format")
+    return fmt
+
+
+def _out_text(payload, fmt):
+    """按 --out-format 取出要落盘的文本。"""
+    if fmt == "envelope":
+        return canonical_json(payload)
+    output = payload.get("output") or {}
+    if fmt == "output":
+        return canonical_json(output)
+    if "value" not in output:
+        raise CliError(
+            "USAGE_BAD_ARGUMENT",
+            "--out-format value 只适用于有 output.value 的命令（run/script/exec），"
+            "本次是 %s" % payload.get("type"),
+            path="--out-format",
+            hint="改用 --out-format output 或 envelope")
+    return canonical_json(output["value"])
+
+
+def _write_out_file(payload, out_file, fmt):
+    """**原子**写：临时文件 + os.replace ⇒ 绝不在目标路径留下写了一半的文件。"""
+    path = os.path.abspath(out_file)
+    text = _out_text(payload, fmt)
+    tmp = "%s.tmp-%d" % (path, os.getpid())
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except OSError as e:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise CliError(
+            "OUTPUT_WRITE_FAILED",
+            "--out-file 写不进去：%s（%s）" % (path, e),
+            path="--out-file",
+            detail={"out_file": path, "format": fmt, "error": str(e)})
+
+
+def _apply_out_sink(payload, exit_code, opts, fmt):
+    """把本次结果写进 --out-file；写不进去**绝不静默**。
+
+    - 本次成功 ⇒ 转成失败信封（`OUTPUT_WRITE_FAILED`），但 `output` 原样保留
+      ⇒ 结果不丢，调用方仍可从 stdout 拿到完整结果；
+    - 本次已经失败 ⇒ 保留原错误（主失败不能被落盘问题盖掉），只把落盘失败
+      记进 `warnings`。
+    """
+    if fmt is None:
+        return payload, exit_code
+    try:
+        _write_out_file(payload, opts.get("out_file"), fmt)
+    except CliError as e:
+        if payload.get("ok"):
+            failed = dict(payload)
+            failed["ok"] = False
+            failed["error"] = err_envelope(e)["error"]
+            return failed, e.exit_code
+        failed = dict(payload)
+        failed["warnings"] = list(payload.get("warnings") or []) + [
+            {"code": "OUTPUT_WRITE_FAILED", "message": e.message}]
+        return failed, exit_code
+    return payload, exit_code
+
+
+# ---------------------------------------------------------------- 命令：job（异步长作业）
+
+JOB_ACTIONS = ("submit", "status", "result", "cancel", "list", "purge")
+
+#: 提交时**转给 worker** 的选项。job 自己的（wait / out-file）与渲染用的
+#: （json / text / human / debug）都不转——worker 只需要跑一次 run。
+_JOB_RUN_OPTIONS = (
+    "backend", "timeout", "queue_timeout", "cap_dir", "registry", "matlab",
+    "session", "cwd", "artifact_dir", "max_sessions", "idle_timeout", "alias",
+    "args", "args_file", "expr", "expr_file", "set", "batch", "batch_file",
+    "capture_workspace", "keep_workspace", "artifact_allow_outside",
+    "auto_session", "no_auto_session",
+)
+
+#: job result 轮询间隔（秒）
+_JOB_POLL_SEC = 0.2
+
+
+def _job_provenance():
+    return {"kind": "job-state", "provider": "matlab-cli",
+            "evidence": [], "residual": None}
+
+
+def cmd_job(ctx, positionals, opts):
+    action = (positionals[0] if positionals else "").lower()
+    if action not in JOB_ACTIONS:
+        raise CliError(
+            "USAGE_BAD_ARGUMENT",
+            "job 子命令：submit|status|result|cancel|list|purge（收到：%s）"
+            % (positionals[0] if positionals else "（空）"),
+            path="<action>",
+            hint="`job submit <fn> --args '<json>'` 提交；"
+                 "`job status|result|cancel <id>` 跟进；`job list` 看全部")
+    rest = positionals[1:]
+    if action == "submit":
+        return _job_submit(ctx, rest, opts)
+    if action in ("list", "purge"):
+        if rest:
+            raise CliError(
+                "USAGE_UNEXPECTED_ARGUMENT",
+                "job %s 不接受作业 id：%s" % (action, rest[0]),
+                hint="`job list` / `job purge` 作用于全部作业")
+        return _job_list() if action == "list" else _job_purge()
+    if not rest:
+        raise CliError("USAGE_MISSING_ARGUMENT",
+                       "用法：job %s <job-id>" % action, path="<job-id>")
+    if action == "status":
+        return _job_status(rest[0])
+    if action == "result":
+        return _job_result(rest[0], opts)
+    return _job_cancel(rest[0])
+
+
+def _job_submit(ctx, rest, opts):
+    from . import jobs
+    # 提交前就把"通道互斥 / 代码文件"判掉：别让作业跑起来才发现是用法错。
+    _check_batch_conflicts(opts)
+    code = _resolve_expr(opts)
+    if code:
+        if rest:
+            raise CliError(
+                "USAGE_UNEXPECTED_ARGUMENT",
+                "--expr 模式不接受位置参数（函数名）：%s" % rest[0],
+                hint="--expr 跑任意代码；要调函数请去掉 --expr")
+        if opts.get("args") is not None or opts.get("args_file"):
+            raise CliError(
+                "USAGE_CONFLICTING_ARGUMENTS",
+                "--expr 与 --args/--args-file 互斥",
+                path="--expr",
+                hint="表达式模式用 --set name=<json> 传工作区变量；"
+                     "要按函数签名传参请去掉 --expr")
+    elif not rest and opts.get("batch") is None and opts.get("batch_file") is None:
+        raise CliError(
+            "USAGE_MISSING_ARGUMENT",
+            "用法：job submit <fn> --args '<json>'"
+            "（或 --expr / --expr-file / --batch / --batch-file）")
+    else:
+        # 入参通道先体检（与 run 用**同一个**解析器 ⇒ 错误逐字一致）：
+        # 提交一个注定失败的作业没有意义，白占一个 worker 与一条作业记录。
+        if opts.get("batch") is not None or opts.get("batch_file") is not None:
+            _load_batch(opts)
+        else:
+            _parse_run_args(opts)
+    run_options = {k: opts[k] for k in _JOB_RUN_OPTIONS
+                   if opts.get(k) is not None}
+    if code:
+        # 提交时就把代码读进来：worker 跑的是**提交那一刻**的文件内容，
+        # 之后文件被改也不会让"提交的和跑的"对不上。
+        run_options["expr"] = code
+        run_options.pop("expr_file", None)
+    jobs.ensure_capacity()
+    pruned = jobs.prune()
+    state = jobs.submit("run", rest, run_options)
+    warnings = []
+    if pruned:
+        warnings.append({
+            "code": "JOB_STORE_PRUNED",
+            "message": "作业存储超过 %d 个，已清掉最老的已结束作业：%s"
+                       % (jobs.MAX_STORED_JOBS, ", ".join(pruned))})
+    return ok_envelope(
+        type_="job-submit", provider="matlab-cli",
+        input_={"action": "submit", "command": "run",
+                "positionals": rest, "options": run_options},
+        output={"job_id": state["job_id"], "state": state["state"],
+                "pid": state.get("pid"),
+                "submitted_at": state.get("submitted_at"),
+                "max_active_jobs": jobs.max_active_jobs(),
+                "next": "matlab-cli job status %s" % state["job_id"]},
+        warnings=warnings, provenance=_job_provenance())
+
+
+def _job_status(job_id):
+    from . import jobs
+    state = jobs.read_state(job_id)
+    output = {
+        "job_id": state.get("job_id"), "state": state.get("state"),
+        "pid": state.get("pid"), "submitted_at": state.get("submitted_at"),
+        "started_at": state.get("started_at"),
+        "finished_at": state.get("finished_at"),
+        "exit_code": state.get("exit_code"),
+        "error_code": state.get("error_code"),
+        "cancel_requested": bool(state.get("cancel_requested")),
+        "has_result": jobs.has_result(job_id),
+        "request": jobs.read_spec(job_id),
+    }
+    if state.get("state") in ("failed", "lost", "cancelled"):
+        output["log_tail"] = jobs.worker_log_tail(job_id)
+    return ok_envelope(type_="job-status", provider="matlab-cli",
+                       input_={"action": "status", "job_id": job_id},
+                       output=output, provenance=_job_provenance())
+
+
+def _job_result(job_id, opts):
+    from . import jobs
+    wait = _as_float(opts.get("wait"), "--wait")
+    if wait is not None and wait < 0:
+        raise CliError(
+            "USAGE_BAD_ARGUMENT", "--wait 不能是负数：%s" % wait, path="--wait",
+            hint="省略或 0 = 不等（拿不到结果就失败）；正数 = 最多等这么多秒")
+    deadline = None if not wait else time.monotonic() + wait
+    while True:
+        state = jobs.read_state(job_id)
+        if state.get("state") in jobs.TERMINAL_STATES:
+            break
+        if deadline is None or time.monotonic() >= deadline:
+            raise CliError(
+                "JOB_RESULT_UNAVAILABLE",
+                "作业 %s 还在跑（state=%s），结果还没产生"
+                % (job_id, state.get("state")),
+                path="<job-id>",
+                detail={"job_id": job_id, "state": state.get("state"),
+                        "pid": state.get("pid")},
+                hint="先 `matlab-cli job status %s`，或加 `--wait <秒>` 等它结束"
+                     % job_id)
+        time.sleep(_JOB_POLL_SEC)
+    data = jobs.read_result(job_id)
+    envelope = data.get("envelope") if isinstance(data, dict) else None
+    if not isinstance(envelope, dict):
+        raise CliError(
+            "JOB_RESULT_UNAVAILABLE",
+            "作业 %s 没有结果可取（state=%s）" % (job_id, state.get("state")),
+            path="<job-id>",
+            detail={"job_id": job_id, "state": state.get("state"),
+                    "log_tail": jobs.worker_log_tail(job_id)},
+            hint="state=lost 说明 worker 进程没了却没留下结果（看 worker.log 排查）；"
+                 "state=cancelled 说明作业被取消；两者都只能重新提交")
+    # 原样回放这次调用的信封（顶层键冻结 ⇒ 作业信息只进 input / provenance）
+    payload = dict(envelope)
+    payload["input"] = dict(payload.get("input") or {}, job_id=job_id)
+    prov = dict(payload.get("provenance") or {})
+    prov.update(kind="job-result", job_id=job_id,
+                job_state=state.get("state"),
+                submitted_at=state.get("submitted_at"))
+    payload["provenance"] = prov
+    return payload
+
+
+def _job_cancel(job_id):
+    from . import jobs
+    state, killed = jobs.cancel(job_id)
+    warnings = []
+    if killed is None:
+        warnings.append({
+            "code": "JOB_ALREADY_FINISHED",
+            "message": "作业 %s 已经结束（state=%s），没有可取消的东西"
+                       % (job_id, state.get("state"))})
+    elif state.get("state") in jobs.ACTIVE_STATES:
+        raise CliError(
+            "JOB_CANCEL_FAILED",
+            "作业 %s 的 worker 没能杀掉（pid=%s）" % (job_id, state.get("pid")),
+            path="<job-id>",
+            detail={"job_id": job_id, "pid": state.get("pid"),
+                    "state": state.get("state")},
+            hint="worker 的进程镜像核对不上或权限不足；确认 pid 后手动结束它")
+    return ok_envelope(
+        type_="job-cancel", provider="matlab-cli",
+        input_={"action": "cancel", "job_id": job_id},
+        output={"job_id": job_id, "state": state.get("state"),
+                "pid": state.get("pid"),
+                "finished_at": state.get("finished_at"),
+                "exit_code": state.get("exit_code"),
+                "error_code": state.get("error_code"),
+                "worker_killed": killed},
+        warnings=warnings, provenance=_job_provenance())
+
+
+def _job_list():
+    from . import jobs
+    warnings = []
+    items = []
+    for state in jobs.list_states():
+        if state.get("state") == "unreadable":
+            warnings.append({
+                "code": "JOB_STATE_UNREADABLE",
+                "message": "%s：%s" % (state.get("job_id"),
+                                       state.get("error_message"))})
+        items.append({
+            "job_id": state.get("job_id"), "state": state.get("state"),
+            "pid": state.get("pid"),
+            "submitted_at": state.get("submitted_at"),
+            "started_at": state.get("started_at"),
+            "finished_at": state.get("finished_at"),
+            "exit_code": state.get("exit_code"),
+            "error_code": state.get("error_code"),
+            "cancel_requested": bool(state.get("cancel_requested")),
+            "positionals": state.get("positionals") or [],
+        })
+    active = sum(1 for s in items if s["state"] in jobs.ACTIVE_STATES)
+    return ok_envelope(
+        type_="job-list", provider="matlab-cli", input_={"action": "list"},
+        output={"jobs": items, "count": len(items), "active": active,
+                "max_active_jobs": jobs.max_active_jobs(),
+                "jobs_dir": jobs.jobs_root()},
+        warnings=warnings, provenance=_job_provenance())
+
+
+def _job_purge():
+    from . import jobs
+    removed, kept = jobs.purge()
+    return ok_envelope(
+        type_="job-purge", provider="matlab-cli", input_={"action": "purge"},
+        output={"removed": removed, "removed_count": len(removed),
+                "kept": kept, "kept_count": len(kept)},
+        provenance=_job_provenance())
+
+
 # ---------------------------------------------------------------- dispatch
 
 _HANDLERS = {
     "list": cmd_list,
+    "describe": cmd_describe,
     "run": cmd_run,
     "script": cmd_script,
     "doctor": cmd_doctor,
     "bench": cmd_bench,
+    "job": cmd_job,
     "session": cmd_session,
     "schema": cmd_schema,
 }
@@ -3030,9 +4205,11 @@ _COMMAND_ARITY = {
     "schema": 0,
     "doctor": 0,
     "bench": 0,
+    "describe": 1,
     "run": 1,
     "script": 1,
     "session": 1,
+    "job": 2,
 }
 
 
@@ -3048,6 +4225,7 @@ def dispatch(command, positionals=None, options=None):
     opts = dict(DEFAULT_OPTIONS)
     opts.update(options or {})
     ctx = None
+    sink_fmt = None
     try:
         # --stop-servicehost 只在**会话结束**时才有意义（session 命令）；
         # 别的命令收了它却什么都不做 = 静默无操作 ⇒ 显式拒绝（退 2）。
@@ -3058,7 +4236,9 @@ def dispatch(command, positionals=None, options=None):
                 "（会话结束/回收时才停 MathWorks Service Host；"
                 "%s 不会结束会话）" % command,
                 path="--stop-servicehost")
-        ctx = Ctx(opts)
+        # 先判命令名与位置参数个数，再构造 Ctx（契约 §2.1 的判定优先级）：
+        # Ctx 会先因 --cap-dir / --backend 不合法抛 USAGE_BAD_ARGUMENT，
+        # 放在前面会让"未知命令"永远报不出来。
         handler = _HANDLERS.get(command)
         if handler is None:
             raise CliError(
@@ -3067,7 +4247,7 @@ def dispatch(command, positionals=None, options=None):
             )
         arity = _COMMAND_ARITY.get(command)
         if arity is not None:
-            if command == "run" and opts.get("expr"):
+            if command == "run" and (opts.get("expr") or opts.get("expr_file")):
                 arity = 0
             if len(positionals) > arity:
                 raise CliError(
@@ -3075,21 +4255,33 @@ def dispatch(command, positionals=None, options=None):
                     "命令 %s 最多接受 %d 个位置参数，多出：%s"
                     % (command, arity, " ".join(positionals[arity:])),
                     hint="去掉多余的位置参数；跑 `matlab-cli --help` 看用法")
+        # 落盘出口的取值校验：必须在"真的去跑"之前（用法错不许等执行完才报），
+        # 但同样排在命令名之后（§2.1：未知命令优先于选项合法性）。
+        sink_fmt = _validate_out_sink(opts)
+        ctx = Ctx(opts)
         payload = handler(ctx, positionals, opts)
         exit_code = EXIT["OK"]
         if payload.get("type") == "batch":
             exit_code = max([int(item.get("exit_code", 0))
                              for item in payload.get("output", {}).get("results", [])]
                             or [0])
-        return payload, exit_code
+        elif not payload.get("ok"):
+            # §2.2：退出码是 error.code 的函数——handler **不抛异常**却返回
+            # ok=false 时（如 session restart 的一半失败）同样成立。以前这里
+            # 对非 batch 命令恒返回 0 ⇒ stdout 说失败、退出码说成功。
+            # error 缺失本身违反 §1（ok=false ⇒ error 非空）⇒ 按内部错误退 5。
+            err = payload.get("error") or {}
+            exit_code = (exit_code_for(err.get("code")) if err.get("code")
+                         else EXIT["INTERNAL"])
+        return _apply_out_sink(payload, exit_code, opts, sink_fmt)
     except CliError as e:
-        return err_envelope(e), e.exit_code
+        return _apply_out_sink(err_envelope(e), e.exit_code, opts, sink_fmt)
     except Exception as e:  # pragma: no cover - 兜底
         err = CliError("INTERNAL_ERROR", "内部错误：%s" % e)
         if opts.get("debug"):
             import traceback
             traceback.print_exc(file=sys.stderr)
-        return err_envelope(err), EXIT["INTERNAL"]
+        return _apply_out_sink(err_envelope(err), EXIT["INTERNAL"], opts, sink_fmt)
     finally:
         if ctx is not None:
             ctx.close()

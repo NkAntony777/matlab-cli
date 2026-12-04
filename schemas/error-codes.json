@@ -39,6 +39,13 @@
       "inherited_from_reference": false
     },
     {
+      "code": "ARTIFACT_OUTSIDE_ROOT",
+      "exit": 1,
+      "summary": "artifact 路径越出允许的根目录",
+      "hint": "artifact 只能落在 --artifact-dir / 工作目录 / 能力目录 / 系统临时目录内；确实要读别处就显式加 --artifact-allow-outside",
+      "inherited_from_reference": false
+    },
+    {
       "code": "BACKEND_UNAVAILABLE",
       "exit": 4,
       "summary": "执行后端不可用",
@@ -112,14 +119,14 @@
       "code": "INPUT_TOO_LARGE",
       "exit": 3,
       "summary": "入参超过大小上限",
-      "hint": "把数据分块传（每块单独调用），或调大配置里的 max_arg_bytes；上限与实测的规模边界见 CONTRACT.md `4.3",
+      "hint": "把数据分块传（每块单独调用），或调大配置里的 max_arg_bytes；上限与实测的规模边界见 CONTRACT.md §9.4",
       "inherited_from_reference": false
     },
     {
       "code": "INPUT_TYPE_UNSUPPORTED",
       "exit": 3,
       "summary": "输入类型不在 JSON↔MATLAB 映射表的支持范围内",
-      "hint": "查 `matlab-cli schema --type-mapping` 看该类型的支持级别；不支持的类型必须显式改造，不能静默降级",
+      "hint": "查 `matlab-cli schema --what type-mapping` 看该类型的支持级别；不支持的类型必须显式改造，不能静默降级",
       "inherited_from_reference": false
     },
     {
@@ -130,10 +137,38 @@
       "inherited_from_reference": true
     },
     {
+      "code": "JOB_CANCEL_FAILED",
+      "exit": 4,
+      "summary": "作业没能取消",
+      "hint": "worker 进程杀不掉（镜像名核对不上/权限不足）；确认 `output.pid` 指向的进程后手动结束它，再重新提交",
+      "inherited_from_reference": false
+    },
+    {
+      "code": "JOB_LIMIT_EXCEEDED",
+      "exit": 4,
+      "summary": "在跑的作业数超过上限",
+      "hint": "先 `matlab-cli job cancel <id>` 或等它们跑完；上限可用 <状态目录>/config.json 的 max_active_jobs 调整",
+      "inherited_from_reference": false
+    },
+    {
+      "code": "JOB_NOT_FOUND",
+      "exit": 3,
+      "summary": "没有这个作业",
+      "hint": "作业 id 由 `matlab-cli job submit` 返回；跑 `matlab-cli job list` 看已提交的作业",
+      "inherited_from_reference": false
+    },
+    {
+      "code": "JOB_RESULT_UNAVAILABLE",
+      "exit": 4,
+      "summary": "作业结果还拿不到",
+      "hint": "作业还在跑：先 `matlab-cli job status <id>`，或用 `--wait <秒>` 等它结束；state=lost/cancelled 时结果根本不存在，看 `worker.log` 排查后重新提交",
+      "inherited_from_reference": false
+    },
+    {
       "code": "OUTPUT_TOO_LARGE",
       "exit": 4,
       "summary": "回包超过大小上限",
-      "hint": "把结果分块取回（每次取一段），或让能力把大数据写成文件、使用 artifacts 契约取回（role+sha256 可判定）；确需更大回包可调大配置里的 max_response_bytes；上限口径见 CONTRACT.md 9.8",
+      "hint": "让能力把大数据写成文件、用 artifacts 契约取回（role+sha256 可判定），或在能力里自己把结果分块、只回传需要的子集（本 CLI 没有回包分页原语）；确需更大回包可调大配置里的 max_response_bytes；上限口径见 CONTRACT.md 9.8",
       "inherited_from_reference": false
     },
     {
@@ -141,6 +176,13 @@
       "exit": 4,
       "summary": "输出类型不在 JSON↔MATLAB 映射表的支持范围内",
       "hint": "查 `matlab-cli schema --what type-mapping` 看该类型的支持级别；不支持的类型必须显式改造，不能静默降级",
+      "inherited_from_reference": false
+    },
+    {
+      "code": "OUTPUT_WRITE_FAILED",
+      "exit": 4,
+      "summary": "--out-file 结果落盘失败",
+      "hint": "确认目标目录存在且可写、磁盘没满；信封里的 output 仍是完整结果，可改用 stdout 或换一个 --out-file 路径重取",
       "inherited_from_reference": false
     },
     {

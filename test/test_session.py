@@ -205,14 +205,42 @@ class TestCrashHealing(SessionTestBase):
         """holder 没了但 MATLAB 还活着 -> MATLAB 成孤儿 -> 必须回收。"""
         import subprocess
         import sys
+        from unittest import mock
+
+        from matlab_cli import procstat
+        dummy = subprocess.Popen([sys.executable, "-c",
+                                   "import time; time.sleep(30)"])
+        try:
+            session_mod.register("MATLAB_1", matlab_pid=dummy.pid,
+                                 holder_pid=999999)
+            # 真进程是 python.exe，heal 杀之前要核对镜像名（防 pid 复用误杀），
+            # 这里显式声明它就是 MATLAB，才能验证"孤儿照常回收"。
+            with mock.patch.object(procstat, "pid_image",
+                                   return_value="matlab.exe"):
+                report = session_mod.heal()
+            self.assertIn(dummy.pid, report["reaped"])
+            self.assertFalse(session_mod.pid_alive(dummy.pid))
+        finally:
+            if dummy.poll() is None:
+                dummy.kill()
+            dummy.wait(timeout=10)
+
+    def test_foreign_image_is_never_killed_by_heal(self):
+        """pid 被系统回收复用后指向别的程序 -> heal **必须拒绝杀**。
+
+        这条护栏是 #9 的核心：宁可漏杀一个残留 MATLAB（占许可），也绝不
+        误杀一个毫不相干的进程。镜像核对不上（或查不到）都算"不是我们的"。
+        """
+        import subprocess
+        import sys
         dummy = subprocess.Popen([sys.executable, "-c",
                                    "import time; time.sleep(30)"])
         try:
             session_mod.register("MATLAB_1", matlab_pid=dummy.pid,
                                  holder_pid=999999)
             report = session_mod.heal()
-            self.assertIn(dummy.pid, report["reaped"])
-            self.assertFalse(session_mod.pid_alive(dummy.pid))
+            self.assertNotIn(dummy.pid, report["reaped"])
+            self.assertTrue(session_mod.pid_alive(dummy.pid))
         finally:
             if dummy.poll() is None:
                 dummy.kill()

@@ -33,14 +33,23 @@ import socket
 import tempfile
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 
 #: 单条请求的最大字节数（防御：别让一个畸形客户端把内存吃光）
 MAX_REQUEST_BYTES = 64 * 1024 * 1024
 
+#: 同时在处理的连接数上限。改前 accept 一个连接就起一个线程，**没有上限**：
+#: 本地任何进程都能开几千个连接，每个线程自带 64 KB 接收缓冲、还都能各自
+#: 读满 64 MB 请求体才被拒 —— 线程数与内存都随连接数线性增长，一个
+#: `while True: connect()` 就能把常驻会话拖死。引擎本来就由 self._lock 串行，
+#: 超过这个数的连接也只是排队，所以直接拒（retry_safe=True：请求**根本没读**，
+#: 客户端可以安全重试）。
+MAX_CONCURRENT_CONNS = 32
+
 
 def _batch_now():
-    return datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="milliseconds")
+    # 与 core.now_iso 同口径：本地时区、带偏移量（批量项的 started_at）。
+    return datetime.now().astimezone().isoformat(timespec="milliseconds")
 
 
 def _batch_error(e):
@@ -50,23 +59,49 @@ def _batch_error(e):
         code = "INTERNAL_ERROR"
     return {"code": code, "message": str(e), "path": getattr(e, "path", None),
             "hint": getattr(e, "hint", None),
-            "detail": getattr(e, "detail", None)}
+            "detail": getattr(e, "detail", None),
+            # 请求是否确定还没送达能力：客户端只有据此才允许自动降级/重放
+            "retry_safe": bool(getattr(e, "retry_safe", False))}
+
+
+def _batch_workspace_persistent(backend):
+    """服务端持有的后端，基础工作区是否**跨请求存活**（才有残留问题）。
+
+    这里是**常驻进程内部**：engine 后端握着同一个 MATLAB 引擎句柄服务所有
+    请求 ⇒ 基础工作区必然跨请求、跨批量项存活，**与 attached 无关**。
+    修复前照搬客户端口径（要求 ``attached``），而 holder 构造 d_backend 时
+    只设 ``eng`` / ``matlab_pid``、从不设 attached ⇒ 恒判"不持久" ⇒ 批量项
+    **从不清工作区**，却把 workspace_cleared 报成 null（= 无残留通道）——
+    是**谎报**：上一项、乃至上一次 CLI 调用留在 base 里的变量，会被本项的
+    ``--capture-workspace`` 读回去。
+    batch / runmat 每次 execute 都起一个新 MATLAB 进程 ⇒ 进程级隔离。
+    """
+    return backend.name in ("engine", "daemon")
 
 
 def _batch_workspace_cleared(backend, keep_workspace, capture, timeout):
     if keep_workspace:
         return False
-    persistent = backend.name == "daemon" or (
-        backend.name == "engine" and getattr(backend, "attached", False))
-    if not persistent or not capture:
+    # 批量项只支持 op=run（见 _execute_batch）⇒ 与单条路径同口径：
+    # 只有 run --capture-workspace 经过基础工作区，才需要先清。
+    if not _batch_workspace_persistent(backend) or not capture:
         return None
     td = tempfile.mkdtemp(prefix="matlab-cli-batch-clear-")
     try:
         code_file = os.path.join(td, "clear.m")
         with open(code_file, "w", encoding="utf-8", newline="\n") as f:
             f.write("clear\n")
-        backend.execute("exec", code_file, {}, cwd=None, capture=False,
-                        timeout=timeout)
+        out = backend.execute("exec", code_file, {}, cwd=None, capture=False,
+                              timeout=timeout)
+        # 引擎后端把 MATLAB 侧的异常写进结果文件并**返回**（不抛）⇒ 不看 ok
+        # 就会把"清失败"当成"已清空"，脏工作区照跑用户代码。
+        if isinstance(out, dict) and out.get("ok") is False:
+            from .errors import CliError
+            raise CliError(
+                "RUNTIME_ERROR",
+                "批量项预清工作区失败：%s" % (out.get("message") or "未知错误"),
+                detail={"identifier": out.get("identifier"),
+                        "phase": "workspace_clear"})
         return True
     finally:
         shutil.rmtree(td, ignore_errors=True)
@@ -83,7 +118,9 @@ class RequestServer(object):
         self._thread = None
         self._stop = threading.Event()
         self._lock = threading.Lock()      # MATLAB 引擎单实例：串行执行
-        self.stats = {"requests": 0, "errors": 0, "max_queue_wait_ms": 0.0}
+        self._conn_slots = threading.BoundedSemaphore(MAX_CONCURRENT_CONNS)
+        self.stats = {"requests": 0, "errors": 0, "rejected": 0,
+                      "max_queue_wait_ms": 0.0}
 
     # ---- 生命周期 ----
     def start(self):
@@ -127,8 +164,36 @@ class RequestServer(object):
             # 现在：连接被立即接手，排队显式发生在 self._lock 上，
             # 等待时间随响应如实回给客户端。线程是 daemon 线程，
             # 进程退出不阻塞；连接处理自带 120 s 超时，不会泄漏。
-            threading.Thread(target=self._safe_handle, args=(conn,),
-                             name="mc-daemon-conn", daemon=True).start()
+            # 但**线程数有上限**（MAX_CONCURRENT_CONNS）：满了就立刻拒，
+            # 绝不为每个连接都起一个线程（见常量处的说明）。
+            if not self._conn_slots.acquire(blocking=False):
+                self.stats["rejected"] += 1
+                self._reject(conn)
+                continue
+            try:
+                threading.Thread(target=self._safe_handle, args=(conn,),
+                                 name="mc-daemon-conn", daemon=True).start()
+            except Exception:
+                # 线程起不来（线程数到顶 / 内存不足）⇒ 槽位必须还回去，
+                # 否则累计几次之后常驻会话**永久**拒连；连接按"未读取"拒掉。
+                self._conn_slots.release()
+                self.stats["rejected"] += 1
+                self._reject(conn)
+
+    def _reject(self, conn):
+        """连接数已满：请求**一个字节都没读** ⇒ 明确可判定、可安全重试。"""
+        self._send(conn, {"ok": False, "error": {
+            "code": "SESSION_LIMIT_EXCEEDED",
+            "message": "常驻会话同时在处理的连接已达上限 %d"
+                       % MAX_CONCURRENT_CONNS,
+            "hint": "错开并发，或等前面的调用跑完再重试；"
+                    "请求未被读取，重试不会重复副作用",
+            "detail": {"max_concurrent_connections": MAX_CONCURRENT_CONNS},
+            "retry_safe": True}})
+        try:
+            conn.close()
+        except OSError:
+            pass
 
     def _safe_handle(self, conn):
         try:
@@ -138,22 +203,29 @@ class RequestServer(object):
                 conn.close()
             except OSError:
                 pass
+            self._conn_slots.release()
 
     def _handle_conn(self, conn):
         conn.settimeout(120.0)
-        buf = b""
+        # 收包 O(n)：以前 `buf += chunk` + `b"\n" not in buf` 对 18 MB 的入参
+        # 要 ~570 ms（每次追加复制整个缓冲区、每轮再整个重扫一遍），60 MB 6.5 s。
+        # 现在 chunk 进列表、只在新 chunk 里找换行。
+        chunks, total = [], 0
         try:
-            while b"\n" not in buf:
+            while True:
                 chunk = conn.recv(65536)
                 if not chunk:
                     break
-                buf += chunk
-                if len(buf) > MAX_REQUEST_BYTES:
-                    self._send(conn, {"ok": False, "error": {
-                        "code": "INPUT_INVALID_VALUE",
-                        "message": "请求体过大"}})
-                    return
-            line, _rest = buf.split(b"\n", 1)
+                chunks.append(chunk)
+                total += len(chunk)
+                if b"\n" in chunk or total > MAX_REQUEST_BYTES:
+                    break
+            if total > MAX_REQUEST_BYTES:
+                self._send(conn, {"ok": False, "error": {
+                    "code": "INPUT_INVALID_VALUE",
+                    "message": "请求体过大"}})
+                return
+            line = b"".join(chunks).split(b"\n", 1)[0]
             req = json.loads(line.decode("utf-8"))
         except (socket.timeout, OSError):
             return
@@ -188,14 +260,19 @@ class RequestServer(object):
                     req.get("args"),
                     cwd=req.get("cwd"),
                     capture=bool(req.get("capture")),
-                    timeout=req.get("timeout"))
+                    timeout=req.get("timeout"),
+                    nargout=req.get("nargout"))
             except Exception as e:
                 from .errors import CliError
                 code = getattr(e, "code", None) or "INTERNAL_ERROR"
                 self.stats["errors"] += 1
                 self._send(conn, {"ok": False, "error": {
                     "code": code, "message": str(e),
-                    "detail": getattr(e, "detail", None)}})
+                    "detail": getattr(e, "detail", None),
+                    # 请求是否确定还没送达能力：客户端只有据此才允许自动降级/重放。
+                    # 这里**默认 False** —— 服务端拿到请求就意味着可能已经在 MATLAB
+                    # 侧跑过；只有后端自己明确标注"尚未发送"（如握手失败）才算安全。
+                    "retry_safe": bool(getattr(e, "retry_safe", False))}})
                 return
         self._send(conn, {"ok": True, "result": result,
                           "queue_wait_ms": queue_wait_ms})
@@ -236,7 +313,8 @@ class RequestServer(object):
                     result = self.backend.execute(
                         "run", target, call.get("args") or {},
                         cwd=call.get("cwd"), capture=bool(call.get("capture")),
-                        timeout=call.get("timeout"))
+                        timeout=call.get("timeout"),
+                        nargout=call.get("nargout"))
                     results.append({
                         "ok": True, "result": result,
                         "workspace_cleared": cleared,

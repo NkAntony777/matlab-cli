@@ -7,7 +7,7 @@ import os
 import unittest
 from unittest import mock
 
-from matlab_cli import cli, core, daemon as daemon_mod, mcp_server
+from matlab_cli import cli, core, daemon as daemon_mod, errors, mcp_server
 from matlab_cli.backends.daemon import DaemonBackend
 from matlab_cli.backends.fake import FakeBackend
 from matlab_cli.envelope import ok_envelope
@@ -18,7 +18,7 @@ from . import support
 
 class _BatchFakeBackend(FakeBackend):
     def execute(self, kind, target, args=None, cwd=None, capture=False,
-                timeout=None):
+                timeout=None, nargout=None):
         if isinstance(args, dict) and args.get("a") == 13:
             self.calls.append({"kind": kind, "target": target, "args": args,
                                "cwd": cwd, "capture": capture,
@@ -28,7 +28,8 @@ class _BatchFakeBackend(FakeBackend):
                                "identifier": "MATLAB:fakeRuntime",
                                "message": "fake runtime boom", "stack": []}]})
         out = super(_BatchFakeBackend, self).execute(
-            kind, target, args, cwd=cwd, capture=capture, timeout=timeout)
+            kind, target, args, cwd=cwd, capture=capture, timeout=timeout,
+            nargout=nargout)
         self.calls[-1]["capture"] = capture
         self.calls[-1]["cap_dir"] = self.cap_dir
         return out
@@ -47,10 +48,11 @@ class _ServerBackend(object):
         self.ensured.append(cap_dir)
 
     def execute(self, kind, target, args=None, cwd=None, capture=False,
-                timeout=None):
+                timeout=None, nargout=None):
         self.calls.append({"kind": kind, "target": target, "args": args,
                            "cwd": cwd, "capture": capture,
-                           "timeout": timeout, "cap_dir": self.cap_dir})
+                           "timeout": timeout, "cap_dir": self.cap_dir,
+                           "nargout": nargout})
         if isinstance(args, dict) and args.get("a") == 13:
             raise CliError("RUNTIME_ERROR", "daemon fake boom", path=target,
                            detail={"exceptions": [{
@@ -58,6 +60,8 @@ class _ServerBackend(object):
                                "message": "daemon fake boom", "stack": []}]})
         return {"ok": True, "value": {"echo": args, "kind": kind,
                                       "target": target},
+                "values": [{"echo": args, "kind": kind, "target": target}],
+                "nargout": 1 if nargout is None else nargout,
                 "console": "", "diagnostics": []}
 
 
@@ -130,7 +134,12 @@ class TestBatchCore(unittest.TestCase):
         self.assertEqual([r["exit_code"] for r in results], [0, 1, 3, 0])
         self.assertEqual(code, 3)
         self.assertFalse(payload["ok"])
-        self.assertEqual(payload["error"]["code"], "RUNTIME_ERROR")
+        # §2.2：顶层 error 必须是**产出 max 退出码的那一项**（退 3 的缺参项），
+        # 否则会出现"退 3 但 error 是退 1 的 RUNTIME_ERROR"。各项自己的错误
+        # 仍在 output.results[] 里，一个都不丢。
+        self.assertEqual(payload["error"]["code"], "INPUT_MISSING_FIELD")
+        self.assertEqual(errors.exit_code_for(payload["error"]["code"]), code)
+        self.assertEqual(results[1]["error"]["code"], "RUNTIME_ERROR")
         self.assertEqual(payload["output"]["summary"],
                          {"total": 4, "succeeded": 2, "failed": 2})
         self.assertEqual([c["args"]["a"] for c in backend.calls], [1, 13, 3])

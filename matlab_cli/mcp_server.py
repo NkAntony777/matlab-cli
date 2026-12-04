@@ -6,11 +6,13 @@
     CLI 命令        MCP 工具            参数对应
     ------------   ----------------   ------------------------------
     doctor         matlab_doctor       --repeat / --backend / --cap-dir / --surface
-    list           matlab_list         --cap-dir / --registry / --brief / --strict
-    run            matlab_run          <fn> / --args / --expr / --set / --capture-workspace / ...
+    list           matlab_list         --cap-dir / --registry / --brief / --strict / --filter / --limit / --offset
+    describe       matlab_describe     <id> / --cap-dir / --registry
+    run            matlab_run          <fn> / --args / --expr / --expr-file / --set / --capture-workspace / ...
     script         matlab_script       <file.m> / --capture-workspace / ...
     session        matlab_session      list|start|stop|status|gc / --name / ...
     bench          matlab_bench        --calls / --repeat / ...
+    job            matlab_job          submit|status|result|cancel|list|purge / --wait
     schema         matlab_schema       --what
 
 **参数面与 CLI 一一对应（不少不漏，由 test/test_mcp_params.py 强制）**：
@@ -46,10 +48,12 @@ SERVER_NAME = "matlab-cli"
 TOOL_COMMANDS = {
     "matlab_doctor": "doctor",
     "matlab_list": "list",
+    "matlab_describe": "describe",
     "matlab_run": "run",
     "matlab_script": "script",
     "matlab_session": "session",
     "matlab_bench": "bench",
+    "matlab_job": "job",
     "matlab_schema": "schema",
 }
 
@@ -107,11 +111,19 @@ def build_server():
               detached: Optional[bool] = None,
               hold: Optional[bool] = None,
               expr: Optional[str] = None,
+              expr_file: Optional[str] = None,
               set_values: Optional[list] = None,
               capture_workspace: Optional[bool] = None,
               surface: Optional[bool] = None,
               auto_session: Optional[bool] = None,
               keep_workspace: Optional[bool] = None,
+              artifact_allow_outside: Optional[bool] = None,
+              filter: Optional[str] = None,
+              limit: Optional[int] = None,
+              offset: Optional[int] = None,
+              out_file: Optional[str] = None,
+              out_format: Optional[str] = None,
+              wait: Optional[float] = None,
               batch: Optional[str] = None,
               batch_file: Optional[str] = None):
         o: dict = {}
@@ -124,56 +136,91 @@ def build_server():
                      ("idle_timeout", idle_timeout), ("name", name),
                      ("alias", alias), ("calls", calls), ("repeat", repeat),
                      ("what", what), ("batch", batch),
-                     ("batch_file", batch_file)):
+                     ("batch_file", batch_file),
+                     ("filter", filter), ("limit", limit),
+                     ("offset", offset), ("out_file", out_file),
+                     ("out_format", out_format), ("wait", wait)):
             if v is not None:
                 o[k] = v
         for k, v in (("brief", brief), ("strict", strict),
                      ("detached", detached), ("hold", hold),
                      ("capture_workspace", capture_workspace),
                      ("surface", surface), ("auto_session", auto_session),
-                     ("keep_workspace", keep_workspace)):
+                     ("keep_workspace", keep_workspace),
+                     ("artifact_allow_outside", artifact_allow_outside)):
             if v is not None:
                 o[k] = bool(v)
         if set_values:
             o["set"] = list(set_values)
         if expr is not None:
             o["expr"] = expr
+        if expr_file is not None:
+            o["expr_file"] = expr_file
         return o
 
     @server.tool(
         name="matlab_doctor",
         description=("环境自检：MATLAB 路径/版本/许可/冷启动耗时/后端可用性/会话状态。"
                      "surface=True 时额外给出**能力面**（按能力域报告支持状态 + 工具箱/许可探测）。"
-                     "对应 CLI：matlab-cli doctor [--surface]。返回统一信封 JSON。"),
+                     "strict=True 时任一检查项 FAIL 即以退出码 4 失败"
+                     "（默认只报 output.healthy / output.failed_checks）。"
+                     "对应 CLI：matlab-cli doctor [--surface] [--strict]。"
+                     "返回统一信封 JSON。"),
     )
     def matlab_doctor(repeat: int = 1, backend: str = "auto", cap_dir: str = "",
                       registry: str = "", matlab: str = "", session: str = "",
                       timeout: float = 0, queue_timeout: float = 0,
-                      surface: bool = False) -> tuple:
+                      surface: bool = False, strict: bool = False,
+                      out_file: str = "", out_format: str = "") -> tuple:
         payload, code = dispatch("doctor", [], _opts(
             repeat=repeat, backend=backend, cap_dir=cap_dir or None,
             registry=registry or None, matlab=matlab or None,
             session=session or None, timeout=timeout or None,
-            queue_timeout=queue_timeout or None, surface=surface))
+            queue_timeout=queue_timeout or None, surface=surface,
+            strict=strict or None,
+            out_file=out_file or None, out_format=out_format or None))
         return _result(payload, code)
 
     @server.tool(
         name="matlab_list",
         description=("能力发现：列出可调用的 .m 函数/脚本，含来源路径、函数签名、"
                      "docstring 首行、文件 sha256、所需工具箱。"
+                     "filter 按 id/relpath 子串过滤（大小写不敏感）；"
+                     "limit/offset 分页（output.total 是过滤后、分页前的总条数）。"
                      "对应 CLI：matlab-cli list。返回统一信封 JSON。"),
     )
     def matlab_list(cap_dir: str = "", registry: str = "",
-                    brief: bool = False, strict: bool = False) -> tuple:
+                    brief: bool = False, strict: bool = False,
+                    filter: str = "", limit: int = 0,
+                    offset: int = 0, out_file: str = "",
+                    out_format: str = "") -> tuple:
         payload, code = dispatch("list", [], _opts(
             cap_dir=cap_dir or None, registry=registry or None,
-            brief=brief, strict=strict))
+            brief=brief, strict=strict, filter=filter or None,
+            limit=limit or None, offset=offset or None,
+            out_file=out_file or None, out_format=out_format or None))
+        return _result(payload, code)
+
+    @server.tool(
+        name="matlab_describe",
+        description=("单个能力的完整说明：签名/参数类型/输出/docstring/来源与 sha256，"
+                     "外加可直接照抄的调用模板（output.call）。"
+                     "id 不存在时以 USAGE_UNKNOWN_CAPABILITY（退 2）失败并给出相近候选。"
+                     "对应 CLI：matlab-cli describe <id>。返回统一信封 JSON。"),
+    )
+    def matlab_describe(id: str = "", cap_dir: str = "",
+                        registry: str = "", out_file: str = "",
+                        out_format: str = "") -> tuple:
+        payload, code = dispatch("describe", [id] if id else [], _opts(
+            cap_dir=cap_dir or None, registry=registry or None,
+            out_file=out_file or None, out_format=out_format or None))
         return _result(payload, code)
 
     @server.tool(
         name="matlab_run",
         description=("调用一个 .m 函数。args 是 JSON 对象字面量（按函数签名取参）。"
                      "**通用执行入口**：expr 给了任意 MATLAB 代码（此时 fn 可省）；"
+                     "长代码用 expr_file 从文件读（与 expr 互斥）；"
                      "set 是 ['name=<json>', ...]，先写工作区变量再执行；"
                      "capture_workspace=True 读回工作区变量；"
                      "keep_workspace=True 保留上一次调用留下的工作区变量"
@@ -181,6 +228,7 @@ def build_server():
                      "batch/batch_file 传 JSON 数组可一次提交多个 run；"
                      "与 expr/args/args_file 互斥。"
                      "对应 CLI：matlab-cli run <fn> --args '<json>' / --expr '<code>' "
+                     "--expr-file <path> "
                      "--set name=<json> / --capture-workspace / --keep-workspace / "
                      "--batch '<json>' / --batch-file <path>。"
                      "返回统一信封 JSON。"),
@@ -202,20 +250,26 @@ def build_server():
                    session: str = "", timeout: float = 0, queue_timeout: float = 0,
                    cwd: str = "", artifact_dir: str = "",
                    expr: str = None,  # type: ignore[assignment]
+                   expr_file: str = "",
                    set: Optional[list[str]] = None,
                    capture_workspace: bool = False,
                    keep_workspace: bool = False,
+                   artifact_allow_outside: bool = False,
                    batch: str = None,  # type: ignore[assignment]
                    batch_file: str = None,  # type: ignore[assignment]
+                   out_file: str = "", out_format: str = "",
                    ) -> tuple:
         o = _opts(backend=backend, cap_dir=cap_dir or None,
                   registry=registry or None, matlab=matlab or None,
                   session=session or None, timeout=timeout or None,
                   queue_timeout=queue_timeout or None, cwd=cwd or None,
                   artifact_dir=artifact_dir or None, expr=expr,
+                  expr_file=expr_file or None,
                   set_values=set, capture_workspace=capture_workspace,
-                  keep_workspace=keep_workspace, batch=batch,
-                  batch_file=batch_file)
+                  keep_workspace=keep_workspace,
+                  artifact_allow_outside=artifact_allow_outside,
+                  batch=batch, batch_file=batch_file,
+                  out_file=out_file or None, out_format=out_format or None)
         # None=未提供；显式空串/"{}" 必须原样转发，不能与缺省混淆。
         # 否则 MCP 会把 --batch '' 静默改成单条调用，或吞掉 batch 与 args 冲突。
         if args is not None:
@@ -236,13 +290,17 @@ def build_server():
                       registry: str = "", matlab: str = "", session: str = "",
                       timeout: float = 0, queue_timeout: float = 0,
                       cwd: str = "", capture_workspace: bool = False,
-                      keep_workspace: bool = False) -> tuple:
+                      keep_workspace: bool = False,
+                      artifact_allow_outside: bool = False,
+                      out_file: str = "", out_format: str = "") -> tuple:
         payload, code = dispatch("script", [path], _opts(
             backend=backend, cap_dir=cap_dir or None, registry=registry or None,
             matlab=matlab or None, session=session or None,
             timeout=timeout or None, queue_timeout=queue_timeout or None,
             cwd=cwd or None, capture_workspace=capture_workspace,
-            keep_workspace=keep_workspace))
+            keep_workspace=keep_workspace,
+            artifact_allow_outside=artifact_allow_outside,
+            out_file=out_file or None, out_format=out_format or None))
         return _result(payload, code)
 
     @server.tool(
@@ -254,11 +312,13 @@ def build_server():
     def matlab_session(action: str = "list", name: str = "", alias: str = "default",
                        detached: bool = False, hold: bool = False,
                        max_sessions: int = 0, idle_timeout: int = 0,
-                       backend: str = "auto", matlab: str = "") -> tuple:
+                       backend: str = "auto", matlab: str = "",
+                       out_file: str = "", out_format: str = "") -> tuple:
         payload, code = dispatch("session", [action], _opts(
             name=name or None, alias=alias, detached=detached, hold=hold,
             max_sessions=max_sessions or None, idle_timeout=idle_timeout or None,
-            backend=backend, matlab=matlab or None))
+            backend=backend, matlab=matlab or None,
+            out_file=out_file or None, out_format=out_format or None))
         return _result(payload, code)
 
     @server.tool(
@@ -268,11 +328,58 @@ def build_server():
     )
     def matlab_bench(calls: int = 30, repeat: int = 3, backend: str = "auto",
                      cap_dir: str = "", matlab: str = "",
-                     timeout: float = 0) -> tuple:
+                     timeout: float = 0, out_file: str = "",
+                     out_format: str = "") -> tuple:
         payload, code = dispatch("bench", [], _opts(
             calls=calls, repeat=repeat, backend=backend,
             cap_dir=cap_dir or None, matlab=matlab or None,
-            timeout=timeout or None))
+            timeout=timeout or None,
+            out_file=out_file or None, out_format=out_format or None))
+        return _result(payload, code)
+
+    @server.tool(
+        name="matlab_job",
+        description=("异步长作业：action=submit 立刻返回 job id（后台 worker 跑一次 run），"
+                     "之后用 status/result/cancel 跟进，list 看全部、purge 清已结束的。"
+                     "submit 的参数面与 matlab_run 相同（fn/args/expr/expr_file/set/batch/"
+                     "batch_file/capture_workspace/…）；"
+                     "result 回放那次调用的**原信封**（ok/error/exit_code 与同步调用一致），"
+                     "wait>0 时最多等这么多秒让作业跑完。"
+                     "对应 CLI：matlab-cli job <action>。返回统一信封 JSON。"),
+    )
+    # args / expr / batch / batch_file 的标注必须**恰好**是 str（见 matlab_run 的说明）：
+    # 标成 Optional[str] 会被 SDK 预解析成 dict，schema 校验直接失败。
+    def matlab_job(action: str = "list", fn: str = "", id: str = "",
+                   args: str = None,  # type: ignore[assignment]
+                   expr: str = None,  # type: ignore[assignment]
+                   expr_file: str = "",
+                   set: Optional[list[str]] = None,
+                   batch: str = None,  # type: ignore[assignment]
+                   batch_file: str = None,  # type: ignore[assignment]
+                   capture_workspace: bool = False,
+                   keep_workspace: bool = False,
+                   artifact_allow_outside: bool = False,
+                   backend: str = "auto", cap_dir: str = "", registry: str = "",
+                   matlab: str = "", session: str = "", timeout: float = 0,
+                   queue_timeout: float = 0, cwd: str = "",
+                   artifact_dir: str = "", wait: float = 0,
+                   out_file: str = "", out_format: str = "") -> tuple:
+        o = _opts(backend=backend, cap_dir=cap_dir or None,
+                  registry=registry or None, matlab=matlab or None,
+                  session=session or None, timeout=timeout or None,
+                  queue_timeout=queue_timeout or None, cwd=cwd or None,
+                  artifact_dir=artifact_dir or None, expr=expr,
+                  expr_file=expr_file or None, set_values=set,
+                  capture_workspace=capture_workspace,
+                  keep_workspace=keep_workspace,
+                  artifact_allow_outside=artifact_allow_outside,
+                  batch=batch, batch_file=batch_file, wait=wait or None,
+                  out_file=out_file or None, out_format=out_format or None)
+        if args is not None:
+            o["args"] = args
+        # fn / id 都给 ⇒ 两个位置参数 ⇒ core 按 arity 显式拒绝（绝不静默忽略）
+        positionals = [action] + [v for v in (fn, id) if v]
+        payload, code = dispatch("job", positionals, o)
         return _result(payload, code)
 
     @server.tool(
@@ -282,8 +389,11 @@ def build_server():
                      "type-mapping = JSON↔MATLAB 类型映射表。"
                      "对应 CLI：matlab-cli schema --what <what>。返回统一信封 JSON。"),
     )
-    def matlab_schema(what: str = "all") -> tuple:
-        payload, code = dispatch("schema", [], _opts(what=what))
+    def matlab_schema(what: str = "all", out_file: str = "",
+                      out_format: str = "") -> tuple:
+        payload, code = dispatch("schema", [], _opts(
+            what=what, out_file=out_file or None,
+            out_format=out_format or None))
         return _result(payload, code)
 
     return server

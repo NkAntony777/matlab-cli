@@ -42,7 +42,8 @@ class TestRegistryReplace(unittest.TestCase):
             names.append(f.name)
             return f
 
-        with mock.patch.object(session_mod.tempfile, "NamedTemporaryFile",
+        # session 现在就地导入 tempfile（启动省 ~12 ms），所以打桩打 stdlib 模块本身。
+        with mock.patch.object(tempfile, "NamedTemporaryFile",
                                side_effect=record):
             session_mod._save([{"session": "A"}])
             session_mod._save([{"session": "B"}])
@@ -203,6 +204,41 @@ class TestRawReaderCompetition(SessionTestBase):
         finally:
             if not os.path.exists(stop):
                 open(stop, "w").close()
+
+
+class TestTouchIsNotDurable(unittest.TestCase):
+    """touch() 是每次调用都走的热路径：只刷心跳时间戳，**不落盘**。
+
+    实测 Windows 上 os.fsync 要 6.9 ms/次，而 os.replace 已经保证了并发读者
+    不会看到半个文件；掉电后时间戳旧几秒没有任何语义后果。
+    结构性变更（登记/注销）仍然必须 fsync。
+    """
+
+    def setUp(self):
+        self._old_home = os.environ.get("MATLAB_CLI_HOME")
+        self.home = tempfile.mkdtemp(prefix="matlab-cli-touch-")
+        os.environ["MATLAB_CLI_HOME"] = self.home
+        session_mod._save([{"session": "A", "last_used_at": 0.0}])
+
+    def tearDown(self):
+        if self._old_home is None:
+            os.environ.pop("MATLAB_CLI_HOME", None)
+        else:
+            os.environ["MATLAB_CLI_HOME"] = self._old_home
+        for name in os.listdir(self.home):
+            os.remove(os.path.join(self.home, name))
+        os.rmdir(self.home)
+
+    def test_touch_does_not_fsync(self):
+        with mock.patch.object(session_mod.os, "fsync") as fsync:
+            session_mod.touch("A")
+        self.assertEqual(fsync.call_count, 0)
+        self.assertGreater(session_mod._load_unlocked()[0]["last_used_at"], 0.0)
+
+    def test_structural_write_still_fsyncs(self):
+        with mock.patch.object(session_mod.os, "fsync") as fsync:
+            session_mod._save([{"session": "B"}])
+        self.assertEqual(fsync.call_count, 1)
 
 
 if __name__ == "__main__":

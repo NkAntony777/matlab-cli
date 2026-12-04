@@ -15,27 +15,71 @@
     fake    假后端（契约级测试 + 多后端接口预留位；不启动 MATLAB）
 
 v2 预留：RunMat / Octave 后端接进同一契约即可，编排层无需改动。
+
+**按需导入**：改前这里把五个后端模块全导一遍，于是每个命令（哪怕
+`--version` / `schema` / `list`）启动都要付 socket / subprocess 的导入钱
+（实测约 15 ms），而一次调用真正用到的后端只有**一个**。现在只登记名字，
+模块在第一次取用时才 import；`in` / `sorted()` / `len()` 只看键，不触发导入。
 """
 
-from .base import Backend as Backend
-from .batch import BatchBackend
-from .daemon import DaemonBackend
-from .engine import EngineBackend
-from .fake import FakeBackend
+import importlib
 
-BACKENDS = {
-    "daemon": DaemonBackend,
-    "engine": EngineBackend,
-    "batch": BatchBackend,
-    "fake": FakeBackend,
+from .base import Backend as Backend
+
+#: 后端名 -> (相对模块, 类名)
+_BACKEND_SPECS = {
+    "daemon": (".daemon", "DaemonBackend"),
+    "engine": (".engine", "EngineBackend"),
+    "batch": (".batch", "BatchBackend"),
+    "fake": (".fake", "FakeBackend"),
+    "runmat": (".runmat", "RunMatBackend"),
 }
 
-# RunMat 后端（v1.1）：文件存在才注册（它依赖本机是否装了 RunMat）
-try:
-    from .runmat import RunMatBackend
-    BACKENDS["runmat"] = RunMatBackend
-except ImportError:  # pragma: no cover
-    pass
+#: 类名 -> 后端名（给 `from .backends import BatchBackend` 这类旧写法兜底）
+_CLASS_TO_NAME = {attr: name for name, (_, attr) in _BACKEND_SPECS.items()}
+
+
+class _LazyBackends(dict):
+    """名字固定、类按需加载的注册表（见模块文档）。"""
+
+    def _load(self, name):
+        cls = dict.get(self, name)
+        if cls is not None:
+            return cls
+        spec = _BACKEND_SPECS.get(name)
+        if spec is None:
+            return None
+        module, attr = spec
+        try:
+            cls = getattr(importlib.import_module(module, __name__), attr)
+        except ImportError:
+            # 后端模块本身导不起来（如依赖缺席）⇒ 视同未注册，
+            # 让上层照旧拿到"未知后端"的可判定错误。
+            dict.pop(self, name, None)
+            return None
+        dict.__setitem__(self, name, cls)
+        return cls
+
+    def __getitem__(self, name):
+        cls = self._load(name)
+        if cls is None:
+            raise KeyError(name)
+        return cls
+
+    def get(self, name, default=None):
+        cls = self._load(name)
+        return default if cls is None else cls
+
+    def values(self):
+        return [self[name] for name in list(self.keys())]
+
+    def items(self):
+        return [(name, self[name]) for name in list(self.keys())]
+
+
+BACKENDS = _LazyBackends()
+for _name in _BACKEND_SPECS:
+    dict.__setitem__(BACKENDS, _name, None)
 
 #: 后端能力说明（doctor 用）
 BACKEND_INFO = {
@@ -55,3 +99,14 @@ def make_backend(name, **kwargs):
     if name not in BACKENDS:
         raise KeyError(name)
     return BACKENDS[name](**kwargs)
+
+
+def __getattr__(name):
+    """PEP 562：保留 `from .backends import BatchBackend` 这类直接取类的写法。"""
+    backend = _CLASS_TO_NAME.get(name)
+    if backend is None:
+        raise AttributeError(name)
+    cls = BACKENDS._load(backend)
+    if cls is None:
+        raise AttributeError(name)
+    return cls

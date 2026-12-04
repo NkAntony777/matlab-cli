@@ -37,7 +37,7 @@ class _StubBackend(object):
         self.calls = []
 
     def execute(self, kind, target, args=None, cwd=None, capture=False,
-                timeout=None):
+                timeout=None, nargout=None):
         code = None
         try:
             with open(target, "r", encoding="utf-8") as f:
@@ -47,7 +47,8 @@ class _StubBackend(object):
         self.calls.append({"kind": kind, "target": target, "args": args,
                            "cwd": cwd, "capture": capture,
                            "cap_dir_at_call": self.cap_dir, "code": code})
-        return {"ok": True, "value": None, "console": "", "diagnostics": []}
+        return {"ok": True, "value": None, "console": "", "diagnostics": [],
+                "nargout": 1 if nargout is None else nargout}
 
 
 class TestWorkspacePersistenceClassifier(unittest.TestCase):
@@ -508,7 +509,7 @@ class TestDiscoveryRulesDocumented(unittest.TestCase):
         self.assertEqual(
             sorted(p["output"].keys()),
             ["cap_dir", "cap_dirs", "capabilities", "count", "registry",
-             "signature_unparsable"])
+             "signature_unparsable", "total"])
 
     def test_3_20_entry_keys(self):
         p = self._list({"fn.m": "function y = fn(a)\ny = a;\nend\n"})

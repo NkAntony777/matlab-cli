@@ -26,12 +26,33 @@ CAP_DIR = os.path.join(REPO_ROOT, "mfunctions")
 #: 验收口径：跑完全量单测后，系统 TEMP 里 matlab-cli 前缀目录**增量必须为 0**。
 _TMP_ROOT = None
 
+#: 退出清理的重试参数（Windows 上刚写过的文件常被杀软/索引器短暂占着句柄）
+_RMTREE_ATTEMPTS = 10
+_RMTREE_DELAY_SEC = 0.2
+
+
+def _rmtree_with_retry(path):
+    """删掉临时根；Windows 上短暂被占的句柄靠重试等过去。
+
+    以前直接 `atexit.register(shutil.rmtree, root, True)`：进程退出时刚写过的
+    sessions.json / holder.log 常被杀软或搜索索引器短暂占着，`rmdir` 失败，
+    `ignore_errors=True` 把失败**静默跳过** ⇒ TEMP 里留下只剩空 `home/` 的残根
+    （2026-12-01 实测一次全量跑完留了 6 个，事后都能删——是瞬时占用不是活句柄）。
+    现在重试若干轮，仍删不掉才放弃（退出路径上不能再抛）。
+    """
+    import time
+    for _ in range(_RMTREE_ATTEMPTS):
+        shutil.rmtree(path, ignore_errors=True)
+        if not os.path.exists(path):
+            return
+        time.sleep(_RMTREE_DELAY_SEC)
+
 
 def _tmp_root():
     global _TMP_ROOT
     if _TMP_ROOT is None:
         _TMP_ROOT = tempfile.mkdtemp(prefix="matlab-cli-test-")
-        atexit.register(shutil.rmtree, _TMP_ROOT, True)
+        atexit.register(_rmtree_with_retry, _TMP_ROOT)
     return _TMP_ROOT
 
 #: 契约冻结的退出码表（**逐字**对齐既有 CLI 约定的语义）
@@ -106,3 +127,36 @@ def sha256_of(path):
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def make_dir_alias(target, link):
+    """建一个"路径在 link、内容指向 target"的目录别名；建不了返回 False。
+
+    先试符号链接（POSIX，或开了开发者模式/有权限的 Windows）；没有符号链接
+    权限的 Windows 退回 **junction**（不需要任何权限）。两种形态
+    `os.path.realpath` 都会解析到 target ⇒ 被测的 realpath 比对口径完全一致，
+    相关用例不必因为权限而跳过（跳过 = 那条护栏在本机根本没被验证过）。
+    """
+    try:
+        os.symlink(target, link, target_is_directory=True)
+        return True
+    except OSError:
+        pass
+    if sys.platform == "win32":
+        import _winapi
+        try:
+            # CPython 的参数语义是 CreateJunction(src, dst)：**在 dst 建 junction、
+            # 指向 src**（本机 3.12 实测；与 stdlib os_helper 的 docstring 字面相反）。
+            _winapi.CreateJunction(target, link)
+            return True
+        except OSError:
+            return False
+    return False
+
+
+def remove_dir_alias(link):
+    """只删别名本身：`os.rmdir` 不会进入目标目录（绝不 rmtree 一个别名）。"""
+    try:
+        os.rmdir(link)
+    except OSError:
+        pass

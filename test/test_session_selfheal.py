@@ -56,7 +56,7 @@ class TestOwnership(SelfHealTestBase):
 
     def test_rebuild_never_touches_foreign_sessions(self):
         """机器上还有**别人**的共享会话时，重建只动我们登记表里的。"""
-        session_mod.register("MATLAB_OURS", matlab_pid=11, holder_pid=12)
+        session_mod.register("MATLAB_OURS", matlab_pid=999991, holder_pid=999992)
         terminated = []
         with mock.patch.object(session_mod, "find_shared_sessions",
                                return_value=["MATLAB_FOREIGN"]), \
@@ -111,7 +111,7 @@ class TestRebuild(SelfHealTestBase):
 
     def test_broken_session_is_replaced_and_endpoint_returns(self):
         """会话在、端点没了 ⇒ 旧会话被收掉 ⇒ 新端点拿回来了。"""
-        session_mod.register("MATLAB_OLD", matlab_pid=11, holder_pid=12)
+        session_mod.register("MATLAB_OLD", matlab_pid=999991, holder_pid=999992)
         terminated = []
         with self._stack(terminated):
             name, ep, how = session_mod.rebuild_our_session()
@@ -122,7 +122,7 @@ class TestRebuild(SelfHealTestBase):
 
     def test_rebuild_failure_is_decidable_error(self):
         """起不来 ⇒ **可判定错误**（退出码 4）+ 失败原因，绝不静默挂住。"""
-        session_mod.register("MATLAB_OLD", matlab_pid=11, holder_pid=12)
+        session_mod.register("MATLAB_OLD", matlab_pid=999991, holder_pid=999992)
         terminated = []
         boom = CliError("BACKEND_UNAVAILABLE", "会话 holder 进程已退出（返回码 1）",
                         detail={"holder_log_tail": "boom"})
@@ -142,6 +142,75 @@ class TestRebuild(SelfHealTestBase):
                 session_mod.rebuild_our_session()
         self.assertEqual(cm.exception.code, "BACKEND_UNAVAILABLE")
         self.assertIn("MATLAB_NEW", terminated)
+
+
+class TestRebuildForceAndInitializing(SelfHealTestBase):
+    """force=True 的两条纪律：死端点不许原样吐回；初始化中的会话不许杀。"""
+
+    def _patch(self, terminated, ready=None, endpoint=None):
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(
+            session_mod, "wait_for_ready", return_value=ready))
+        stack.enter_context(mock.patch.object(
+            session_mod, "terminate_our_session",
+            side_effect=lambda name, **kw: terminated.append(name)))
+        stack.enter_context(mock.patch.object(
+            session_mod, "check_session_limit"))
+        stack.enter_context(mock.patch.object(
+            session_mod, "spawn_holder", return_value=mock.Mock(pid=4242)))
+        stack.enter_context(mock.patch.object(
+            session_mod, "wait_for_new_session",
+            return_value={"session": "MATLAB_NEW"}))
+        stack.enter_context(mock.patch.object(
+            session_mod, "daemon_endpoint", return_value=endpoint))
+        return stack
+
+    def test_force_does_not_hand_back_the_dead_endpoint(self):
+        """端点登记还在但已确认连不上 ⇒ 必须真重建，不能把死端点当 existing。"""
+        session_mod.register("MATLAB_OLD", matlab_pid=999991, holder_pid=999992)
+        session_mod.set_daemon_endpoint("MATLAB_OLD",
+                                        {"host": "127.0.0.1", "port": 4444})
+        terminated = []
+        dead = {"host": "127.0.0.1", "port": 4444}
+        with self._patch(terminated, ready={"session": "MATLAB_OLD",
+                                            "ready": True},
+                         endpoint=dead):
+            name, ep, how = session_mod.rebuild_our_session(force=True)
+        self.assertEqual(how, "rebuilt")
+        self.assertEqual(name, "MATLAB_NEW")
+        self.assertIn("MATLAB_OLD", terminated)
+
+    def test_initializing_session_is_never_terminated(self):
+        """holder 活着但还没 ready ⇒ 那是**正在初始化**，绝不能杀。"""
+        import subprocess
+        import sys
+        holder = subprocess.Popen([sys.executable, "-c",
+                                   "import time; time.sleep(30)"])
+        try:
+            session_mod.register("MATLAB_BOOT", matlab_pid=999991,
+                                 holder_pid=holder.pid)
+            terminated = []
+            with self._patch(terminated, ready=None):
+                with self.assertRaises(CliError) as cm:
+                    session_mod.rebuild_our_session(force=True)
+            self.assertEqual(cm.exception.code, "BACKEND_UNAVAILABLE")
+            self.assertEqual(cm.exception.exit_code, 4)
+            self.assertIn("初始化", cm.exception.message)
+            self.assertNotIn("MATLAB_BOOT", terminated)
+        finally:
+            holder.kill()
+            holder.communicate(timeout=30)
+
+    def test_dead_holder_that_never_became_ready_is_terminated(self):
+        """holder 已死且没 ready ⇒ 那是崩溃遗留，照常收掉重建。"""
+        session_mod.register("MATLAB_CRASH", matlab_pid=999991,
+                             holder_pid=999992)
+        terminated = []
+        with self._patch(terminated, ready=None,
+                         endpoint={"host": "127.0.0.1", "port": 5555}):
+            name, ep, how = session_mod.rebuild_our_session(force=True)
+        self.assertEqual(how, "rebuilt")
+        self.assertIn("MATLAB_CRASH", terminated)
 
 
 class TestCoreWiring(SelfHealTestBase):

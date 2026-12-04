@@ -6,10 +6,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "matlab-cli"
-version = "1.6.0"
+version = "1.8.0"
 description = "让 Agent 与脚本以命令行方式可靠调用 MATLAB：能力可发现、结构化 JSON 输出、可判定退出码、低调用开销"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 # SPDX 表达式（PEP 639）：**不是** `license = {text = ...}`（已弃用）。
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
@@ -24,17 +24,20 @@ classifiers = [
 ]
 
 # 运行时依赖（锁版本区间；均为纯 Python wheel，不含 MATLAB 二进制）
+# **只有 MCP 出口真的需要 `mcp`**；核心命令（doctor / list / run / script /
+# session / bench / schema）只用标准库。`jsonschema` 只在测试里用来按契约
+# 校验信封 ⇒ 放 `test` extra，不该让每个安装者都背上它（2026-12 审核）。
 dependencies = [
     "mcp>=2.3.0,<3",
-    "jsonschema>=4.26.0,<5",
 ]
 
 [project.optional-dependencies]
 # 官方 MATLAB Engine API for Python（需要本机已装 MATLAB 且有许可）。
 # 不放进默认依赖：它按 MATLAB 版本发布，不装 MATLAB 的人装它没有意义。
 engine = ["matlabengine>=26.2"]
-# 契约级测试（标准库 unittest 已够用；这里只给想要 pytest 的人）
-test = ["pytest>=8"]
+# 契约级测试（标准库 unittest 已够用；这里只给想要 pytest 的人）。
+# jsonschema 用来把信封按 schemas/envelope.schema.json 严格校验一遍。
+test = ["pytest>=8", "jsonschema>=4.26.0,<5"]
 
 [project.scripts]
 matlab-cli = "matlab_cli.cli:main_entry"

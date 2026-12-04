@@ -12,15 +12,22 @@
   2. 需要读 MATLAB 原始字节时（-batch 的 stderr），按 ACP 解码，不用 UTF-8 硬解。
 """
 
-import ctypes
+import os
 
 
 def system_acp():
-    """Windows ANSI 代码页编号（本机实测 936）。"""
+    """Windows ANSI 代码页编号（本机实测 936）；非 Windows 返回 None。
+
+    以前非 Windows 上 `ctypes.windll` 不存在 ⇒ AttributeError 被吞 ⇒ 恒返回 936，
+    doctor 于是在 Linux/macOS 上也宣称 "ACP=936"。没有的东西就报 None。
+    """
+    if os.name != "nt":
+        return None
+    import ctypes  # 只有 Windows 真要问 ACP 时才用（ctypes 导入约 7 ms）
     try:
         return int(ctypes.windll.kernel32.GetACP())
     except Exception:
-        return 936
+        return None
 
 
 def decode_native(data):
@@ -34,7 +41,12 @@ def decode_native(data):
         return data
     if not data:
         return ""
-    for enc in ("utf-8", "gbk", "cp%d" % system_acp(), "cp1252"):
+    candidates = ["utf-8", "gbk"]
+    acp = system_acp()
+    if acp is not None:
+        candidates.append("cp%d" % acp)
+    candidates.append("cp1252")
+    for enc in candidates:
         try:
             return data.decode(enc)
         except (UnicodeDecodeError, LookupError):

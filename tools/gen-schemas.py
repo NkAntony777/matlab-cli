@@ -246,7 +246,11 @@ def write_all():
     os.makedirs(SCHEMA_DIR, exist_ok=True)
     for name, data in build().items():
         path = os.path.join(SCHEMA_DIR, name)
-        with open(path, "w", encoding="utf-8") as f:
+        # newline="\n"：三份契约**恒 LF**（与 .gitattributes 的 eol=lf 一致）。
+        # 改前用平台默认换行 ⇒ Windows 上生成出 CRLF，git diff --check 会把
+        # 每一行新增都判成"尾随空白"（cr-at-eol），发布前的门禁永远红。
+        # --check 走文本模式读（通用换行），对已有文件的行尾不敏感。
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
             f.write("\n")
         print("wrote", path)

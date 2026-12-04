@@ -78,7 +78,7 @@
 | 机制 | 入口 | 覆盖了什么 | 为什么不是"再堆命令" |
 |---|---|---|---|
 | **① 通用执行入口** | `run --expr '<code>'` | **任意**代码 / 任意函数 / 任意脚本 | 新增能力 = 新增一段代码，**不新增命令** |
-| **② 工作区读写** | `--set name=<json>`（写）＋ `--capture-workspace`（读） | 脚本变量、eval 出来的变量、多返回值、变量类型（class/size/value） | 同上 |
+| **② 工作区读写** | `--set name=<json>`（写）＋ `--capture-workspace`（读） | 脚本变量、eval 出来的变量、变量类型（class/size/value）。**函数的多返回值不走这里**——由 `output.values` 直接给出（见 CONTRACT §1.5） | 同上 |
 | **③ 能力面** | `doctor --surface` | 按能力域报告支持状态 ＋ 工具箱探测 ＋ 许可探测 | 同上（本表 `1 的机器可读形态） |
 
 > 设计纪律：**新增能力应当尽量不新增顶层命令**（可作为子命令/参数扩展）。
@@ -120,14 +120,14 @@ CLI 进程因此**不必 import matlab.engine、也不必做引擎握手** ⇒
 | **categorical** | partial | object{values,categories} | 类别顺序与 missing 语义只能近似 | `OUTPUT_TYPE_UNSUPPORTED` |
 | **datetime** | partial | string(ISO 8601) | **时区 / Format / NaT 无法表达**；编码失败（编码期间 MATLAB warning、空串、回读校验不一致）**显式报错**，不静默降级 | `OUTPUT_TYPE_UNSUPPORTED` |
 | **duration** | partial | string | Format 与负时长语义简化 | `OUTPUT_TYPE_UNSUPPORTED` |
-| **sparse** | supported | object{format,rows,cols,nnz,i,j,v} | — | — |
+| **sparse** | partial | object{format,rows,cols,nnz,i,j,v} | JSON 没有稀疏类型，只能按 (i, j, v) 三元组表达；且只有出参方向 | — |
 | complex | partial | object{real,imag} | JSON 无复数类型 | — |
 | **function_handle** | unsupported | — | 函数句柄没有可移植的 JSON 表示 | `OUTPUT_TYPE_UNSUPPORTED`(4) |
 | **classdef 对象** | unsupported | — | 内部状态不可通用序列化（私有属性/对象身份/句柄语义都丢） | `OUTPUT_TYPE_UNSUPPORTED`(4) |
 | **gpuArray** | unsupported | — | 需专用 GPU 传输通道 | `OUTPUT_TYPE_UNSUPPORTED`(4) |
 | JSON null（入参） | unsupported | — | MATLAB 没有与 null 对应的值（用 `[]` 或 missing） | `INPUT_TYPE_UNSUPPORTED`(3) |
 
-**统计**：30 条映射，覆盖 27 个 MATLAB 类；supported 15 / partial 11 / unsupported 4。
+**统计**：30 条映射，覆盖 27 个 MATLAB 类；supported 14 / partial 12 / unsupported 4。
 
 ---
 
@@ -216,7 +216,7 @@ RunMat v0.7.2 已接成 `--backend runmat`（默认安装位置由 `matlab_cli/b
 | **P0-4 --timeout 双路径语义**（daemon 快路径 / engine 一致） | **已测（真机 + 协议级）** | 真机三路径（默认 auto→daemon、显式 daemon、engine）均退 6 + `TIMEOUT`（本轮通过）；daemon 服务端透传协议用录制后端验（不起 MATLAB） |
 | 引擎软超时的"MATLAB 侧计算仍跑完" | **口径声明，未实测** | 引擎无法硬中断是官方 API 事实（FutureResult 只有 cancel）；"计算确实跑完"未做计时验证 |
 
-> 上述行为同时写进 [CONTRACT.md](./CONTRACT.md)（§1.6 / §3.2 / §4.1 / §9.4 / §9.6），
+> 上述行为同时写进 [CONTRACT.md](./CONTRACT.md)（§1.7 / §3.2 / §4.1 / §9.4 / §9.6），
 > 并由 `test/test_contract_audit.py` 的 29 条新断言做「契约 ↔ 实现」双向锁定。
 
 ### 5.2 P1-1 工具箱与许可探测的覆盖状态（2026-11-30 本轮，如实标注）

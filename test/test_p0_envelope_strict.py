@@ -49,8 +49,8 @@ def nest_lists(n, innermost=1):
     return value
 
 
-def nest_dicts(n, innermost=None):
-    """n 层嵌套对象。"""
+def nest_dicts(n, innermost=1):
+    """n 层嵌套对象（叶子用 1：入参方向的 JSON null 会被判死，见 §4）。"""
     value = innermost
     for _ in range(n):
         value = {"x": value}

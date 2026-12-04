@@ -644,6 +644,12 @@ class TestServiceHostStopSwitch(unittest.TestCase):
 
     def test_stop_service_host_targets_both_images(self):
         from matlab_cli import session as sm
+        if os.name != "nt":
+            report = sm.stop_service_host()
+            self.assertEqual(report["stopped"], [])
+            self.assertEqual(sorted(report["absent"]), sorted(sm.SERVICEHOST_IMAGES))
+            self.assertEqual(report["failed"], [])
+            return
         seen = []
 
         def _fake_run(cmd, **kw):
@@ -882,6 +888,33 @@ class TestRealMatlabEndToEnd(unittest.TestCase):
         started = self._cli_json(["session", "start", "--detached",
                                  "--alias", "real"])
         self.assertTrue(started["ok"])
+
+
+class TestUpperMedianConvention(unittest.TestCase):
+    """中位数口径统一为**上中位**（偶数样本取靠上的那个，不取中间两数平均）。
+
+    改前四处中位数各写一遍 `s[len(s) // 2]`（doctor 冷启动、bench 三个），
+    口径随时可能漂移；现在统一走 `core._upper_median`。
+    """
+
+    def test_even_sample_takes_upper(self):
+        self.assertEqual(core._upper_median([1, 2, 3, 4]), 3)
+        self.assertEqual(core._upper_median([4, 1, 3, 2]), 3)
+
+    def test_odd_sample(self):
+        self.assertEqual(core._upper_median([5, 1, 3]), 3)
+
+    def test_empty_is_none(self):
+        self.assertIsNone(core._upper_median([]))
+
+    def test_no_stray_median_implementations(self):
+        """core.py 里只许 `_upper_median` 一处实现中位数。"""
+        import inspect
+        with open(core.__file__, "r", encoding="utf-8") as f:
+            src = f.read()
+        rest = src.replace(inspect.getsource(core._upper_median), "")
+        self.assertEqual(rest.count("// 2]"), 0,
+                         "中位数又出现第二处实现（口径会漂移）")
 
 
 if __name__ == "__main__":

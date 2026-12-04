@@ -68,7 +68,7 @@ import shutil
 import subprocess
 import time
 
-from .base import Backend
+from .base import Backend, kill_tree, popen_isolated
 from ..encoding import decode_native
 from ..errors import CliError
 
@@ -124,7 +124,7 @@ try
         end
 
         rmq_diaglist = {};
-        rmq_value = [];
+        rmq_values = {[]};
         rmq_codeerror = cell(0, 1);
 
         if strcmp(rmq_mode, 'run')
@@ -148,10 +148,39 @@ try
                     rmq_vals{rmq_k} = [];
                 end
             end
-            rmq_value = feval(rmq_target, rmq_vals{:});
+            % nargout 按能力声明的返回值个数驱动（0=不取值，N>1=逐个取值）。
+            % 以前写死 1：零输出函数必然 TooManyOutputs，多输出函数的第
+            % 2..N 个返回值静默消失。
+            % RunMat 不支持"展开式左值"（`[c{:}] = f(...)` / `[a{k}, b] = f(...)`
+            % 会报 dynamic output count is not supported for expanded semantic
+            % calls），所以多返回值只能按**固定元数**分支写死。
+            rmq_nout = rmq_params.nargout;
+            if rmq_nout == 0
+                feval(rmq_target, rmq_vals{:});
+                rmq_values = {};
+            elseif rmq_nout == 1
+                rmq_values = {feval(rmq_target, rmq_vals{:})};
+            elseif rmq_nout == 2
+                [rmq_o1, rmq_o2] = feval(rmq_target, rmq_vals{:});
+                rmq_values = {rmq_o1, rmq_o2};
+            elseif rmq_nout == 3
+                [rmq_o1, rmq_o2, rmq_o3] = feval(rmq_target, rmq_vals{:});
+                rmq_values = {rmq_o1, rmq_o2, rmq_o3};
+            elseif rmq_nout == 4
+                [rmq_o1, rmq_o2, rmq_o3, rmq_o4] = feval(rmq_target, rmq_vals{:});
+                rmq_values = {rmq_o1, rmq_o2, rmq_o3, rmq_o4};
+            else
+                error('mc:unsupported', ...
+                    'RunMat backend supports at most 4 return values (got %d)', rmq_nout);
+            end
         elseif strcmp(rmq_mode, 'script')
+            % 路径里的单引号必须写两遍，否则会从字符串字面量里"逃逸"出去
+            % 变成代码（`a'); system('x` 这种文件名就能注入任意语句）。
+            % MATLAB 侧 mc_script.m 一直是这么转义的；这里以前直接拼。
+            % 转义由 Python 侧做完再经 params.json 传进来（不依赖 RunMat
+            % 的 strrep），字段名 target_literal 存"已转义"的字面量内容。
             rmq_q = char(39);
-            rmq_cmd = ['run(' rmq_q rmq_target rmq_q ');'];
+            rmq_cmd = ['run(' rmq_q rmq_params.target_literal rmq_q ');'];
             rmq_tmp = evalin('base', rmq_cmd);
         else
             rmq_set = rmq_read_json(rmq_params.set_file);
@@ -167,10 +196,21 @@ try
             end
         end
 
-        [rmq_encoded, rmq_diaglist] = rmq_enc(rmq_value, rmq_diaglist);
+        rmq_encoded = cell(1, numel(rmq_values));
+        for rmq_k = 1:numel(rmq_values)
+            [rmq_ev, rmq_ed] = rmq_enc(rmq_values{rmq_k}, rmq_diaglist);
+            rmq_encoded{rmq_k} = rmq_ev;
+            rmq_diaglist = rmq_ed;
+        end
         rmq_res = struct();
         rmq_res.ok = true;
-        rmq_res.value = rmq_encoded;
+        rmq_res.nargout = numel(rmq_values);
+        if isempty(rmq_encoded)
+            rmq_res.value = [];
+        else
+            rmq_res.value = rmq_encoded{1};
+        end
+        rmq_res.values = rmq_encoded;
         rmq_res.diagnostics = rmq_diaglist;
         rmq_res.code_error = rmq_codeerror;
         if rmq_capture
@@ -512,6 +552,8 @@ class RunMatBackend(Backend):
                 "找不到 runmat.exe",
                 hint="安装 RunMat（https://github.com/Isi-dev/RunMat），或用 "
                      "环境变量 %s / runmat_exe= 指定可执行文件路径" % ENV_VAR,
+                # 连可执行文件都没有 ⇒ 能力函数一次都没跑过 ⇒ 可安全降级重放
+                retry_safe=True,
             )
         return exe
 
@@ -567,7 +609,7 @@ class RunMatBackend(Backend):
 
     # ---------------------------------------------------------------- 执行
     def execute(self, kind, target, args=None, cwd=None, capture=False,
-                timeout=None):
+                timeout=None, nargout=None):
         """执行一次调用（契约见 Backend.execute）。"""
         eff_timeout = self.timeout if timeout is None else timeout
         if kind not in ("run", "script", "exec"):
@@ -603,6 +645,10 @@ class RunMatBackend(Backend):
             params = {
                 "mode": kind,
                 "target": str(target) if kind == "run" else os.path.abspath(target),
+                # script 模式驱动要拼 `run('...')`，路径里的单引号必须写两遍，
+                # 否则会逃逸出字符串字面量变成代码（见驱动里的说明）。
+                "target_literal": (_quote_matlab_string(
+                    os.path.abspath(target))[1:-1] if kind == "script" else ""),
                 "args_file": os.path.abspath(args_file) if kind == "run" else "",
                 "set_file": os.path.abspath(set_file) if set_file else "",
                 "code_file": code_file,
@@ -611,6 +657,7 @@ class RunMatBackend(Backend):
                 "cap_dir": os.path.abspath(self.cap_dir) if self.cap_dir else "",
                 "work_dir": os.path.abspath(td),
                 "capture": bool(capture),
+                "nargout": 1 if nargout is None else int(nargout),
             }
             self._write_params(td, params)
             self._write_driver(td, mode=kind, arg_names=arg_names)
@@ -674,7 +721,7 @@ class RunMatBackend(Backend):
     def _run(self, exe, td, timeout=None):
         """跑一次 RunMat；超时强杀整个进程树并抛 TIMEOUT。"""
         eff_timeout = self.timeout if timeout is None else timeout
-        proc = subprocess.Popen(
+        proc = popen_isolated(
             [exe, "driver.m"],
             cwd=td,
             stdout=subprocess.PIPE,
@@ -693,35 +740,23 @@ class RunMatBackend(Backend):
                 "RunMat 执行超时（%s 秒）" % eff_timeout,
                 detail={"exit_code": proc.returncode},
             )
+        except BaseException:
+            # Ctrl+C / 进程被要求退出：别把 runmat.exe 留成孤儿
+            self._kill_tree(proc)
+            raise
         return {"stdout": stdout, "stderr": stderr, "returncode": proc.returncode}
 
     @staticmethod
     def _kill_tree(proc):
         """杀掉 runmat.exe 及其子进程（Windows 用 taskkill /T）。"""
-        try:
-            if os.name == "nt":
-                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               timeout=60)
-        except Exception:
-            pass
-        try:
-            proc.kill()
-        except Exception:
-            pass
-        # 必须确认进程真的没了：kill 只是异步的，taskkill 之后仍可能短暂
-        # 出现在 tasklist 里（那正是"残留进程"的来源）。
-        try:
-            proc.wait(timeout=15)
-        except Exception:
-            pass
+        kill_tree(proc)
 
     @staticmethod
     def _read_out(out_file):
         """读结果文件；内容不是合法 JSON 时返回 None（不抛）。"""
         try:
             return Backend._read_out(out_file)
-        except (ValueError, OSError, TypeError):
+        except (CliError, ValueError, OSError, TypeError):
             return None
 
     @staticmethod

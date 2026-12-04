@@ -36,7 +36,12 @@ CONTRACT_MD = os.path.join(REPO_ROOT, "CONTRACT.md")
 #: 2^53：MATLAB double 可精确表示的最大整数（int64|uint64 行的 partial 语义）
 INT64_LIMIT = 2 ** 53
 
-#: §3 冻结的错误码集合（本线只补触发点，**不新立、不移除**码）
+#: §3 冻结的错误码集合。**冻结的是"不许静默增删"**：
+#:   - 2026-11-30 的本线（P1-4）只补触发点，不新立、不移除码；
+#:   - 之后每一批新增都必须是**有意的**：在下面按日期逐条登记理由，且同步
+#:     CONTRACT §3 与 schemas/error-codes.json（gen-schemas --check 把关）；
+#:   - 移除已有码属于破坏性变更（升 MAJOR），不在这个集合的"维护"范围内。
+#: 当前共 **35 个**：16 个沿用既有约定 + 19 个本项目专有（见 CONTRACT §8.1）。
 FROZEN_CODES = {
     "ARTIFACT_MISSING", "BACKEND_UNAVAILABLE", "CAPABILITY_DEPENDENCY_MISSING",
     "CAPABILITY_SIGNATURE_UNPARSABLE", "CAPABILITY_UNAVAILABLE",
@@ -46,6 +51,18 @@ FROZEN_CODES = {
     # 2026-11-30 P1-8 批次**有意新增**（回包体积上限，退出码 4）：契约已登记
     # （CONTRACT 错误码表 + CONTRACT 9.8），不是静默新增；守门继续有效。
     "OUTPUT_TOO_LARGE",
+    # 2026-12-03 安全线**有意新增**（artifact 路径越界，退出码 1）：契约 §1.3
+    # 与 §3.4 已登记，schemas/error-codes.json 已重新生成。
+    "ARTIFACT_OUTSIDE_ROOT",
+    # 2026-12-04 功能拓展**有意新增**（--out-file 落盘失败，退出码 4）：
+    # 契约 §3.3 与 §8.1 已登记，schemas/error-codes.json 已重新生成。
+    "OUTPUT_WRITE_FAILED",
+    # 2026-12-04 功能拓展**有意新增**（job 异步长作业）：
+    # 契约 §3.2/§3.3 与 §8.1 已登记，schemas/error-codes.json 已重新生成。
+    "JOB_NOT_FOUND",
+    "JOB_LIMIT_EXCEEDED",
+    "JOB_RESULT_UNAVAILABLE",
+    "JOB_CANCEL_FAILED",
     "OUTPUT_TYPE_UNSUPPORTED", "RUNTIME_ERROR", "SESSION_LIMIT_EXCEEDED",
     "SESSION_QUEUE_TIMEOUT", "SESSION_UNAVAILABLE", "TIMEOUT",
     "USAGE_BAD_ARGUMENT", "USAGE_CONFLICTING_ARGUMENTS",
@@ -78,8 +95,14 @@ class TestP14DeadCodesNowReachable(unittest.TestCase):
     """四个曾无任何触发点的错误码：现在都有真实可达路径。"""
 
     def test_frozen_code_set_unchanged(self):
-        """码集合冻结：不新立、不移除（只补触发点）。"""
+        """码集合冻结：与实现**逐字一致**，不许静默新立或移除。
+
+        新增只能走"逐批登记"（见 FROZEN_CODES 上方与集合内的批次注释），并同步
+        CONTRACT §3 与 schemas/error-codes.json；总数一并锁住 ⇒ 多一个/少一个
+        码在任何方向上都会被抓住。
+        """
         self.assertEqual(set(errors.ERR_CODES), FROZEN_CODES)
+        self.assertEqual(len(FROZEN_CODES), 35)
 
     def test_bare_invocation_reports_usage_no_command(self):
         code, payload, _ = support.cli_json([])

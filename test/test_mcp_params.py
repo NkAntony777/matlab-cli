@@ -32,10 +32,12 @@ from . import support
 CONTRACT_POSITIONALS = {
     "matlab_doctor": [],
     "matlab_list": [],
+    "matlab_describe": ["id"],
     "matlab_run": ["fn"],
     "matlab_script": ["path"],
     "matlab_session": ["action"],
     "matlab_bench": [],
+    "matlab_job": ["action", "fn", "id"],
     "matlab_schema": [],
 }
 
@@ -78,7 +80,7 @@ def _tool_schemas():
 
 
 class TestContractTableIsParseable(unittest.TestCase):
-    def test_all_seven_tools_are_listed(self):
+    def test_all_tools_are_listed(self):
         rows = _contract_table()
         self.assertEqual(sorted(rows), sorted(CONTRACT_POSITIONALS))
 

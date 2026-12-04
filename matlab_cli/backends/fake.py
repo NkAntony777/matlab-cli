@@ -71,9 +71,11 @@ class FakeBackend(Backend):
         return spec
 
     def execute(self, kind, target, args=None, cwd=None, capture=False,
-                timeout=None):
+                timeout=None, nargout=None):
+        nargout = 1 if nargout is None else int(nargout)
         self.calls.append({"kind": kind, "target": target, "args": args,
-                           "cwd": cwd, "timeout": timeout})
+                           "cwd": cwd, "timeout": timeout,
+                           "nargout": nargout})
         spec = self._spec(args)
         if spec.get("fail"):
             code = spec.get("code") or "RUNTIME_ERROR"
@@ -101,9 +103,12 @@ class FakeBackend(Backend):
             value["artifacts"] = items
         console = spec.get("console", "")
         diagnostics = spec.get("diagnostics", []) or []
+        # 与真实驱动同形：回显 nargout（编排层靠它识别"驱动是旧版"）
         return {
             "ok": True,
-            "value": value,
+            "value": None if nargout == 0 else value,
+            "values": [] if nargout == 0 else [value],
+            "nargout": nargout,
             "console": console,
             "diagnostics": diagnostics,
         }

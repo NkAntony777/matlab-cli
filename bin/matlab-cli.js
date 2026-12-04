@@ -16,17 +16,18 @@
 
 const { spawnSync } = require('child_process');
 const path = require('path');
+const { probePython } = require('./python-probe');
 
 const PKG_ROOT = path.resolve(__dirname, '..');
 
-// 与 pyproject.toml 的 requires-python 保持一致（>=3.9）。
-const MIN_PYTHON = [3, 9];
+// 与 pyproject.toml 的 requires-python 保持一致（>=3.10；硬依赖 mcp>=2.3.0 要求 >=3.10）。
+const MIN_PYTHON = [3, 10];
 
 // Python 依赖（与 pyproject.toml [project].dependencies 一致）。
 // 逐条给可复制的 pip 命令，不自动安装。
+// jsonschema 只在测试里用（pyproject 的 `test` extra）⇒ 运行时不需要，不查。
 const REQUIRED_DEPS = [
   { module: 'mcp', spec: 'mcp>=2.3.0,<3', why: 'MCP（stdio）出口需要' },
-  { module: 'jsonschema', spec: 'jsonschema>=4.26.0,<5', why: '契约自校验需要' },
 ];
 
 function fail(title, lines, code) {
@@ -46,88 +47,39 @@ function warn(title, lines) {
   process.stderr.write('\n');
 }
 
-/** 跑一条命令看它能不能用（不打印它的输出）。 */
-function probePython(argv) {
-  try {
-    const r = spawnSync(argv[0], argv.slice(1), {
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 20000,
-    });
-    return r.status === 0 || (r.status === null && !r.error);
-  } catch (e) {
-    return false;
-  }
-}
-
-/** 取 Python 版本号 [major, minor]；拿不到返回 null。 */
-function pythonVersion(python) {
-  const code =
-    'import sys;print(str(sys.version_info[0]) + "." + str(sys.version_info[1]))';
-  try {
-    const r = spawnSync(python.cmd, python.prefix.concat(['-c', code]), {
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 20000,
-    });
-    if (r.status !== 0 || !r.stdout) return null;
-    const m = /(\d+)\.(\d+)/.exec(r.stdout);
-    if (!m) return null;
-    return [parseInt(m[1], 10), parseInt(m[2], 10)];
-  } catch (e) {
-    return null;
-  }
-}
-
 function versionTooOld(v) {
   if (v[0] !== MIN_PYTHON[0]) return v[0] < MIN_PYTHON[0];
   return v[1] < MIN_PYTHON[1];
 }
 
-/** 查找可用的 Python；返回 {cmd, prefix} 或 null。 */
-function whichPython() {
+/** 查找可用的 Python；返回 {cmd, prefix, info} 或 null。 */
+function whichPython(mods) {
   const explicit = process.env.MATLAB_CLI_PYTHON;
   if (explicit && explicit.trim()) {
     const cmd = explicit.trim();
-    if (!probePython([cmd, '--version'])) {
+    const info = probePython([cmd], mods);
+    if (!info) {
       fail('MATLAB_CLI_PYTHON 指向的 Python 不可用：' + cmd, [
         '该环境变量应当指向一个可执行的 Python 解释器。',
         '检查路径拼写，或先单独跑一次 ' + cmd + ' --version 看它是否可用。',
       ], 4);
     }
-    return { cmd: cmd, prefix: [] };
+    return { cmd: cmd, prefix: [], info: info };
   }
   for (const cmd of ['python3', 'python']) {
-    if (probePython([cmd, '--version'])) return { cmd: cmd, prefix: [] };
+    const info = probePython([cmd], mods);
+    if (info) return { cmd: cmd, prefix: [], info: info };
   }
-  if (process.platform === 'win32' && probePython(['py', '-3', '--version'])) {
-    return { cmd: 'py', prefix: ['-3'] };
+  if (process.platform === 'win32') {
+    const info = probePython(['py', '-3'], mods);
+    if (info) return { cmd: 'py', prefix: ['-3'], info: info };
   }
   return null;
 }
 
-/** 检查 Python 依赖；返回缺失项列表。 */
-function missingDeps(python) {
-  const mods = REQUIRED_DEPS.map((d) => d.module);
-  const code =
-    'import importlib.util as u,sys,json;' +
-    'print(json.dumps({m: (u.find_spec(m) is not None) for m in sys.argv[1:]}))';
-  try {
-    const r = spawnSync(python.cmd, python.prefix.concat(['-c', code, ...mods]), {
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 30000,
-    });
-    if (r.status !== 0 || !r.stdout) return [];
-    const found = JSON.parse(r.stdout.trim());
-    return REQUIRED_DEPS.filter((d) => !found[d.module]);
-  } catch (e) {
-    return [];
-  }
-}
-
 function main() {
-  const python = whichPython();
+  const mods = REQUIRED_DEPS.map((d) => d.module);
+  const python = whichPython(mods);
   if (!python) {
     fail('没有找到可用的 Python。', [
       '本工具需要 Python ' + MIN_PYTHON.join('.') + ' 或更高版本。',
@@ -148,8 +100,8 @@ function main() {
     ], 4);
   }
 
-  const version = pythonVersion(python);
-  if (version && versionTooOld(version)) {
+  const version = python.info.v;
+  if (versionTooOld(version)) {
     fail('Python 版本过低：' + version.join('.') + '（需要 >= ' + MIN_PYTHON.join('.') + '）', [
       '请升级 Python，或用 MATLAB_CLI_PYTHON 指向一个更高版本的解释器。',
     ], 4);
@@ -157,7 +109,7 @@ function main() {
 
   // 依赖缺失**不阻断**核心命令（doctor / list / run / script / session / bench / schema
   // 只用标准库），但要给出可复制的下一步命令；只有 MCP 出口才真的需要 mcp。
-  const missing = missingDeps(python);
+  const missing = REQUIRED_DEPS.filter((d) => !python.info.deps[d.module]);
   if (missing.length) {
     const lines = ['以下 Python 依赖未安装（未自动安装）。按需执行：', ''];
     for (const dep of missing) {
@@ -165,7 +117,8 @@ function main() {
       lines.push('  python -m pip install "' + dep.spec + '"');
       lines.push('');
     }
-    lines.push('核心命令不受影响；只有 MCP 出口与契约自校验需要上面这些依赖。');
+    // 上面列的只是运行时硬依赖（当前只有 mcp）；jsonschema 仅测试用，不在此列。
+    lines.push('核心命令不受影响；只有 MCP 出口（matlab-cli-mcp）需要上面这些依赖。');
     warn('部分 Python 依赖缺失', lines);
   }
 

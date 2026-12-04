@@ -201,8 +201,9 @@ _TABLE = [
     {
         "matlab": "sparse", "scope": "any",
         "json": "object{format, rows, cols, nnz, i, j, v}",
-        "direction": "out", "support": SUPPORTED, "error_code": None,
-        "reason": "",
+        "direction": "out", "support": PARTIAL, "error_code": None,
+        "reason": "JSON 没有稀疏矩阵类型，只能按 (i, j, v) 三元组表达；"
+                  "且只有出参方向（声明成入参直接拒绝）",
         "notes": "按 (i, j, v) 三元组编码，避免稠密化撑爆内存（诊断 SPARSE_AS_TRIPLET）。",
     },
     {
@@ -301,8 +302,25 @@ def error_code_for(matlab_type, direction):
     return INPUT_UNSUPPORTED_CODE if direction == "in" else OUTPUT_UNSUPPORTED_CODE
 
 
+#: 出参方向的判定用：声明类型在**入参方向**是否允许（映射表里至少有一行
+#: direction 是 in 或 in+out）。table/timetable/categorical/datetime/duration/
+#: sparse/complex 只有 out 行 ⇒ 声明成入参就在 Python 侧拦下，不进 MATLAB 等 16 s。
+def input_allowed(matlab_type):
+    if not matlab_type:
+        return True          # 未声明类型不做判定（与 json_matches_declared 同口径）
+    rows = _DECLARED_INDEX.get(str(matlab_type).strip().lower())
+    if not rows:
+        return False         # 映射表里没有的类型 ⇒ 不支持（support_for 同样报 UNSUPPORTED）
+    return any(row["direction"] in ("in", "in+out") for row in rows)
+
+
 def classify_json(value):
-    """给一个 JSON 值定名：返回 (matlab 类型, 形态)。"""
+    """给一个 JSON 值定名：返回 (matlab 类型, 形态)。
+
+    数组判定走 **C 级 type 集**（`set(map(type, ...))`）而不是逐元素
+    `all(isinstance(...))`：后者对 1e6 标量是两遍 Python 循环（~100 ms），
+    而本函数在入参体检里对每个带声明的参数都会被调一次。口径不变。
+    """
     if value is None:
         return ("null", "any")
     if isinstance(value, bool):
@@ -314,11 +332,12 @@ def classify_json(value):
     if isinstance(value, list):
         if not value:
             return ("cell", "array")
-        if all(isinstance(x, bool) for x in value):
+        types = set(map(type, value))
+        if types == {bool}:
             return ("logical", "array")
-        if all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in value):
+        if types <= {int, float}:
             return ("double", "vector")
-        if all(isinstance(x, list) for x in value):
+        if types == {list}:
             return ("double", "matrix")
         return ("cell", "array")
     if isinstance(value, dict):
@@ -331,38 +350,71 @@ def _is_json_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+#: 三类"叶子同质"数组的叶子谓词与精确类型集（type 集，bool 与 int 在这里严格区分）
+_NUMERIC_LEAF = frozenset((int, float))
+_LOGICAL_LEAF = frozenset((bool,))
+_TEXT_LEAF = frozenset((str,))
+
+
+def _regular_shape(value, leaf_ok, leaf_types):
+    """规整数组的形状：每个叶子都满足 ``leaf_ok``、各层长度一致。
+
+    :return: 形状 tuple（叶子 ``()``、``(3,)`` 向量、``(2,2)`` 矩阵、``(2,2,2)`` nd）；
+             不规整 / 含不合格叶子 / 空数组 -> None
+
+    性能口径（**不许回归** bigdata 路径）：**宽而浅快路**——一层的 type 集
+    全是叶子类型时直接判 ``(len,)``，一次 C 级迭代、零逐元素 Python 调用
+    （1e6 标量 ~10 ms；改前逐元素递归 ~150 ms）。有子数组的才逐个比对形状。
+    """
+    if leaf_ok(value):
+        return ()
+    if not isinstance(value, list) or not value:
+        # 空数组形状不唯一：[] 既是空 double 也是空 cell，无法从 JSON 断定
+        return None
+    if set(map(type, value)) <= leaf_types:
+        return (len(value),)
+    first = _regular_shape(value[0], leaf_ok, leaf_types)
+    if first is None:
+        return None
+    for item in value[1:]:
+        if _regular_shape(item, leaf_ok, leaf_types) != first:
+            return None
+    return (len(value),) + first
+
+
 def _numeric_array_shape(value):
     """纯数值嵌套数组的形状（规则与 MATLAB jsondecode 建矩阵一致）。
 
     :return: 形状 tuple（如 (3,) 向量、(2,2) 矩阵、(2,2,2) nd）；
              不规整 -> None
     """
-    if _is_json_number(value):
-        return ()
-    if not isinstance(value, list) or not value:
-        # 空数组形状不唯一：[] 既是空 double 也是空 cell，无法从 JSON 断定
-        return None
-    shapes = []
-    for item in value:
-        shape = _numeric_array_shape(item)
-        if shape is None:
-            return None
-        shapes.append(shape)
-    if len(set(shapes)) != 1:
-        # 嵌套深度或每层长度不一致 -> MATLAB 建不出矩形数值数组
-        return None
-    return (len(value),) + shapes[0]
+    return _regular_shape(value, _is_json_number, _NUMERIC_LEAF)
 
 
-def _leaves_all_numeric(value):
-    """递归检查所有叶子是否都是 JSON number。"""
+def _logical_array_shape(value):
+    """纯布尔嵌套数组的形状（logical 数组 ⇔ array<boolean>）。"""
+    return _regular_shape(value, lambda v: isinstance(v, bool), _LOGICAL_LEAF)
+
+
+def _text_array_shape(value):
+    """纯字符串嵌套数组的形状（string/cellstr 数组 ⇔ array<string>）。"""
+    return _regular_shape(value, lambda v: isinstance(v, str), _TEXT_LEAF)
+
+
+def _leaves_all_of(value, leaf_ok):
+    """递归检查所有叶子是否都满足 ``leaf_ok``。"""
     if isinstance(value, list):
-        return all(_leaves_all_numeric(item) for item in value)
-    return _is_json_number(value)
+        return all(_leaves_all_of(item, leaf_ok) for item in value)
+    return leaf_ok(value)
 
 
-def _numeric_list_problem(value):
-    """数值声明下 list 入参被拒的具体问题；(label, hint) 或 None。"""
+def _list_problem(value, label, shape_fn, leaf_ok):
+    """list 入参被拒的具体问题；(label, hint) 或 None（形状规整 ⇒ 没问题）。
+
+    :param label: "数值" / "布尔" / "字符串"（错误信息与 hint 里用）
+    :param shape_fn: 形状判定（同 json_matches_declared 用的那一个）
+    :param leaf_ok: 叶子谓词（区分"叶子都对、只是形状不规整"与"混了别的类型"）
+    """
     if not isinstance(value, list):
         return None
     if not value:
@@ -372,13 +424,19 @@ def _numeric_list_problem(value):
                 "若确需传空：把声明改成 cell（`[]` 在 cell 声明下合法；"
                 "用 arguments 块声明时 MATLAB 会转成 0×0 cell），"
                 "或让能力函数内部自建空值")
-    if _numeric_array_shape(value) is not None:
+    if shape_fn(value) is not None:
         return None
-    if _leaves_all_numeric(value):
-        return ("形状不规整的数值数组",
-                "嵌套深度与每层长度必须一致（MATLAB 只接受矩形数值数组）")
-    return ("含非数值元素的数组",
-            "数值声明只接受数值标量或纯数值数组；混合类型请把声明改成 cell")
+    if _leaves_all_of(value, leaf_ok):
+        return ("形状不规整的%s数组" % label,
+                "嵌套深度与每层长度必须一致（MATLAB 只接受矩形数组）")
+    return ("含非%s元素的数组" % label,
+            "%s声明只接受%s标量或纯%s数组；混合类型请把声明改成 cell"
+            % (label, label, label))
+
+
+def _numeric_list_problem(value):
+    """数值声明下 list 入参被拒的具体问题；(label, hint) 或 None。"""
+    return _list_problem(value, "数值", _numeric_array_shape, _is_json_number)
 
 
 
@@ -437,8 +495,12 @@ def json_matches_declared(value, declared):
       - 形状规整的数值数组/矩阵/nd——与 schemas/type-mapping.json 的
         double scalar/vector/matrix/nd 四行（标量/向量/矩阵/nd 均
         supported）逐字对齐。
-    字符串、结构体、布尔、null、混合 cell 仍显式不匹配（调用方报
-    INPUT_SCHEMA_VIOLATION），不放宽成"什么都接受"。
+    `logical` 声明接受布尔标量与规整的布尔数组；`char`/`string` 类声明接受
+    字符串标量与规整的字符串数组——与映射表的 `logical/array`（in+out
+    supported）和 `string/array`（in+out partial）两行对齐。改前这两类只认
+    标量、数组一律退 3，与映射表矛盾（审核发现）。
+    空数组 `[]` 在以上任何声明下都拒绝（形状不唯一，见 types.empty_array_ruling）；
+    结构体、null、混合 cell 对数值/逻辑/字符串声明仍不匹配，**不放宽成"什么都接受"**。
     """
     key = str(declared or "").strip().lower()
     if key in _NUMERIC:
@@ -448,9 +510,13 @@ def json_matches_declared(value, declared):
             return _numeric_array_shape(value) is not None
         return False
     if key in _LOGICAL:
-        return isinstance(value, bool)
+        if isinstance(value, bool):
+            return True
+        return isinstance(value, list) and _logical_array_shape(value) is not None
     if key in _TEXTUAL:
-        return isinstance(value, str)
+        if isinstance(value, str):
+            return True
+        return isinstance(value, list) and _text_array_shape(value) is not None
     if key in _CELL:
         return isinstance(value, list)
     if key in _STRUCT:
@@ -492,13 +558,36 @@ def validate_declared_args(args, declared, cap_name=None):
                 path=name,
                 detail={"declared_type": decl, "matlab_type": decl},
             )
+        if key and not input_allowed(key):
+            # 映射表里只有 out 行的类型（table/datetime/categorical/…）：
+            # JSON 入参变不成它们，进了 MATLAB 也只会被参数校验打回。
+            # 在这里拦下 = 省掉一次冷启动（"不起 MATLAB 就能判死"）。
+            raise CliError(
+                INPUT_UNSUPPORTED_CODE,
+                "能力 %s 的参数 %s 声明为 %s，该类型在 JSON↔MATLAB 映射表里"
+                "只能作为出参（direction=out），不能作为入参" % (
+                    cap_name or "?", name, decl),
+                path=name,
+                hint="入参改传可映射的基础类型（数值/字符串/逻辑/结构体/cell），"
+                     "让能力函数内部再构造该对象",
+                detail={"declared_type": decl, "matlab_type": decl,
+                        "direction": "out"},
+            )
         if not json_matches_declared(value, key):
             label = _json_kind_cn(value)
             hint = None
             if key in _NUMERIC:
                 problem = _numeric_list_problem(value)
-                if problem:
-                    label, hint = problem
+            elif key in _LOGICAL:
+                problem = _list_problem(value, "布尔", _logical_array_shape,
+                                        lambda v: isinstance(v, bool))
+            elif key in _TEXTUAL:
+                problem = _list_problem(value, "字符串", _text_array_shape,
+                                        lambda v: isinstance(v, str))
+            else:
+                problem = None
+            if problem:
+                label, hint = problem
             raise CliError(
                 "INPUT_SCHEMA_VIOLATION",
                 "能力 %s 的参数 %s 声明为 %s，收到的是 %s"

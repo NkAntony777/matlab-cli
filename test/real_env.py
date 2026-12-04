@@ -26,7 +26,7 @@ r"""真机档的**私有环境**：自建会话、自清理、只碰自己的资
   2. `MATLAB_CLI_REAL_HOME`       —— 真机档专用覆盖
   3. `MATLAB_CLI_HOME`            —— 调用方显式给的（验收就是这么跑的：
      `MATLAB_CLI_HOME=D:\tmp\mcli-real\home`）
-  4. 兜底：D 盘上的私有目录（按用户名隔离）
+  4. 兜底：系统临时目录下的私有目录（按用户名隔离）
 
 **注意**：共享 MATLAB 会话是**机器级**的。若机器上还有**别人**的共享会话，
 单用户许可会让"再起一台"失败 ⇒ 真机档会**显式报错**（而不是悄悄附着到
@@ -50,14 +50,15 @@ _STOP_TIMEOUT = 120
 
 
 def _default_private_home():
-    """兜底的私有 HOME：D 盘优先（纪律：不落 C 盘），按用户名隔离。"""
+    """兜底的私有 HOME：系统临时目录下、按用户名隔离。
+
+    以前写死 D 盘临时目录下的一个固定目录（作者本机的"不落 C 盘"纪律）：
+    换台没有 D 盘的机器就悄悄落到别处，路径还对不上。想放到 D 盘的，显式设
+    `MATLAB_CLI_TEST_REAL_HOME=<D 盘上的目录>` 即可。
+    """
     user = (os.environ.get("USERNAME") or os.environ.get("USER")
             or "default")
-    base = None
-    if os.path.isdir("D:\\"):
-        base = os.path.join("D:\\", "tmp", "matlab-cli-real-home")
-    if base is None:
-        base = os.path.join(tempfile.gettempdir(), "matlab-cli-real-home")
+    base = os.path.join(tempfile.gettempdir(), "matlab-cli-real-home")
     return os.path.join(base, user)
 
 

@@ -258,9 +258,9 @@
       "scope": "any",
       "json": "object{format, rows, cols, nnz, i, j, v}",
       "direction": "out",
-      "support": "supported",
+      "support": "partial",
       "error_code": null,
-      "reason": "",
+      "reason": "JSON 没有稀疏矩阵类型，只能按 (i, j, v) 三元组表达；且只有出参方向（声明成入参直接拒绝）",
       "notes": "按 (i, j, v) 三元组编码，避免稠密化撑爆内存（诊断 SPARSE_AS_TRIPLET）。"
     },
     {

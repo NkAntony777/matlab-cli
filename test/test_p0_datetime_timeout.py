@@ -48,19 +48,21 @@ class _RecordingBackend(object):
         pass
 
     def execute(self, kind, target, args=None, cwd=None, capture=False,
-                timeout=None):
+                timeout=None, nargout=None):
         self.calls.append({"kind": kind, "target": target, "args": args,
                            "cwd": cwd, "capture": capture,
                            "timeout": timeout})
-        return {"ok": True, "value": {"echo": target}, "console": "",
-                "diagnostics": []}
+        return {"ok": True, "value": {"echo": target},
+                "values": [{"echo": target}],
+                "nargout": 1 if nargout is None else nargout,
+                "console": "", "diagnostics": []}
 
 
 class _TimeoutRaisingBackend(_RecordingBackend):
     """模拟引擎后端的软超时：到点抛 TIMEOUT（MATLAB 侧计算不中断）。"""
 
     def execute(self, kind, target, args=None, cwd=None, capture=False,
-                timeout=None):
+                timeout=None, nargout=None):
         self.calls.append({"kind": kind, "target": target, "args": args,
                            "cwd": cwd, "capture": capture,
                            "timeout": timeout})
