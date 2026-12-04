@@ -75,6 +75,7 @@ class TestBaselinePathOverride(unittest.TestCase):
 
     def test_copy_flow_leaves_repo_baseline_untouched(self):
         """注入式负例的**副本**流程不得碰仓库里的基线文件。"""
+        support.require_perf_baseline(BASELINE)
         before = support.sha256_of(BASELINE)
         tmp_dir = tempfile.mkdtemp(prefix="matlab-cli-baseline-",
                                    dir=support._tmp_root())
@@ -92,6 +93,9 @@ class TestBaselinePathOverride(unittest.TestCase):
 
 class TestBaselineFile(unittest.TestCase):
     """基线文件：存在、结构合法、阈值合理（schema 2.0）。"""
+
+    def setUp(self):
+        support.require_perf_baseline(BASELINE)
 
     def test_baseline_exists(self):
         self.assertTrue(os.path.exists(BASELINE),

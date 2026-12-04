@@ -410,6 +410,7 @@ class TestBigdataGateUnified(unittest.TestCase):
     """P2-1：大数据各规模门禁口径统一（中位硬门禁 + p95 参考红线）。"""
 
     def test_baseline_bigdata_items_have_unified_gate(self):
+        support.require_perf_baseline(BASELINE)
         with open(BASELINE, "r", encoding="utf-8") as f:
             base = json.load(f)
         self.assertEqual(base.get("schema_version"), "2.0")
@@ -489,6 +490,7 @@ class TestDoctorBaselineSourced(unittest.TestCase):
     """P2-2：doctor 性能数字引用基线文件（带来源与日期），不写死。"""
 
     def test_load_perf_baseline_reads_repo_file(self):
+        support.require_perf_baseline(BASELINE)
         base = core._load_perf_baseline()
         self.assertIsNotNone(base, "仓库里应有 tools/perf-baseline.json")
         self.assertEqual(base["schema_version"], "2.0")
@@ -497,6 +499,7 @@ class TestDoctorBaselineSourced(unittest.TestCase):
         self.assertGreater(base["thresholds"]["fast_path_ms"]["median"], 0)
 
     def test_perf_verdict_uses_baseline_values(self):
+        support.require_perf_baseline(BASELINE)
         base = core._load_perf_baseline()
         fast_med = base["thresholds"]["fast_path_ms"]["median"]
         cold_med = base["thresholds"]["cold_path_ms"]["median"]

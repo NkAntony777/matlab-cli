@@ -61,6 +61,7 @@ class DoctorTestBase(unittest.TestCase):
 # ---------------------------------------------------------------- ① 数字矛盾
 class TestPerfVerdictPrefersLiveCold(unittest.TestCase):
     def test_live_cold_wins_over_stale_baseline(self):
+        support.require_perf_baseline(core.PERF_BASELINE_PATH)
         base = core._load_perf_baseline()
         cold_med = base["thresholds"]["cold_path_ms"]["median"]
         verdict = core._perf_verdict(None, "one-shot-batch", {}, baseline=base,
@@ -75,6 +76,7 @@ class TestPerfVerdictPrefersLiveCold(unittest.TestCase):
         self.assertIn("冷启动 37.089 s", verdict["source"])
 
     def test_without_live_measurement_baseline_is_used(self):
+        support.require_perf_baseline(core.PERF_BASELINE_PATH)
         base = core._load_perf_baseline()
         verdict = core._perf_verdict(None, "one-shot-batch", {}, baseline=base)
         self.assertIsNone(verdict["live_cold_ms"])
@@ -88,6 +90,7 @@ class TestPerfVerdictPrefersLiveCold(unittest.TestCase):
         self.assertNotIn("无基线数据", verdict["summary"])
 
     def test_attached_mode_untouched(self):
+        support.require_perf_baseline(core.PERF_BASELINE_PATH)
         base = core._load_perf_baseline()
         verdict = core._perf_verdict(None, "attached", {}, baseline=base,
                                      live_attach_ms=312.5)

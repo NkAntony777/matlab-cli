@@ -144,6 +144,7 @@ class TestGuardProbe(unittest.TestCase):
         self.assertIn("kill_pid", payload["problems"][0]["error"]["message"])
 
     def test_injected_without_recovery_event_cannot_pass(self):
+        support.require_perf_baseline()
         fake_ml = mock.Mock()
         fake_ml.warmup_fast_path.return_value = (1.0, True, 1, "")
         fake_ml._crash_recovery.return_value = {
@@ -177,6 +178,7 @@ class TestGuardProbe(unittest.TestCase):
                             for p in payload["problems"]), payload["problems"])
 
     def test_successful_injection_uses_one_cli_wall_batch(self):
+        support.require_perf_baseline()
         fake_ml = mock.Mock()
         fake_ml.warmup_fast_path.return_value = (1.0, True, 1, "")
         fake_ml._crash_recovery.return_value = {

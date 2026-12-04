@@ -1,0 +1,3 @@
+This is the public clean snapshot of matlab-cli.
+Performance baseline (tools/perf-baseline.json) is intentionally excluded;
+baseline-dependent tests skip only when this marker is present.

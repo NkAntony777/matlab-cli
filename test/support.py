@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unittest
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PYTHON = sys.executable
@@ -127,6 +128,23 @@ def sha256_of(path):
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+#: 公开快照标记：公开仓按发布约定不含 tools/perf-baseline.json（私有仓仍有）。
+PUBLIC_SNAPSHOT_MARKER = os.path.join(REPO_ROOT, ".public-snapshot")
+
+
+def require_perf_baseline(path=None):
+    """基线相关用例的前置门：**只**在公开快照里允许缺基线。
+
+    私有仓没有 .public-snapshot 标记 ⇒ 文件缺失时后续断言照旧失败，守住
+    "仓库必须有性能基线"这条护栏；公开快照有标记且按约定不含基线 ⇒ 跳过
+    这些只能读本机基线的用例（doctor 的"无基线数据"优雅降级仍由其它用例覆盖）。
+    """
+    path = path or os.path.join(REPO_ROOT, "tools", "perf-baseline.json")
+    if not os.path.exists(path) and os.path.exists(PUBLIC_SNAPSHOT_MARKER):
+        raise unittest.SkipTest(
+            "公开快照按约定不含性能基线；私有仓的基线守护测试原样运行")
 
 
 def make_dir_alias(target, link):
