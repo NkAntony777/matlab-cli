@@ -137,8 +137,10 @@ class TestKillPidHonesty(unittest.TestCase):
 
     def test_matching_image_kills(self):
         with mock.patch.object(procstat, "pid_image", return_value="MATLAB.exe"), \
-                mock.patch("matlab_cli.session.subprocess.run") as run:
+                mock.patch("matlab_cli.session.subprocess.run") as run, \
+                mock.patch.object(session_mod.os, "kill") as kill:
             run.return_value = mock.Mock(returncode=0)
+            kill.return_value = None
             self.assertTrue(session_mod.kill_pid(1234, expect_image="matlab"))
 
     def test_any_of_tuple_matches(self):
@@ -146,8 +148,10 @@ class TestKillPidHonesty(unittest.TestCase):
             with self.subTest(image=image):
                 with mock.patch.object(procstat, "pid_image",
                                        return_value=image), \
-                        mock.patch("matlab_cli.session.subprocess.run") as run:
+                        mock.patch("matlab_cli.session.subprocess.run") as run, \
+                        mock.patch.object(session_mod.os, "kill") as kill:
                     run.return_value = mock.Mock(returncode=0)
+                    kill.return_value = None
                     self.assertTrue(session_mod.kill_pid(
                         1234, expect_image=("python", "matlab")))
 
